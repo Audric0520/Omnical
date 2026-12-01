@@ -10,6 +10,7 @@ import {
   Palette,
   RefreshCw,
   Search,
+  WifiOff,
   X,
 } from 'lucide-react';
 import {
@@ -32,6 +33,7 @@ import { AnimatePresence, motion } from 'framer-motion';
 import { menuVariants } from '../../motion/presets';
 import { CategoryMeta, resolveCategoryMeta } from '../../constants/categories';
 import { useAuth } from '../../contexts/AuthContext';
+import { useOnlineStatus } from '../../hooks/useOnlineStatus';
 
 interface TopNavBarProps {
   view: CalendarView;
@@ -105,6 +107,7 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   const { user } = useAuth();
+  const isOnline = useOnlineStatus();
 
   const headerDateLabel = useMemo(() => {
     if (view === 'month') {
@@ -450,6 +453,31 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
               onDisableBackgroundReminders={onDisableBackgroundReminders}
             />
           </div>
+
+          {/* Offline Badge — device connectivity, independent of the sync queue */}
+          {!isOnline && (
+            <div
+              role="status"
+              title="You're offline — changes are saved on this device"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-theme-border-strong/50 bg-theme-elevated px-2.5 py-1.5 text-[11px] font-bold text-theme-text"
+            >
+              <WifiOff
+                className="w-3.5 h-3.5 text-theme-accent shrink-0"
+                aria-hidden="true"
+              />
+              <span className="whitespace-nowrap">
+                Offline
+                <span className="hidden sm:inline">
+                  {' '}
+                  · changes are saved on this device
+                </span>
+                <span className="sr-only sm:hidden">
+                  {' '}
+                  · changes are saved on this device
+                </span>
+              </span>
+            </div>
+          )}
 
           {/* Unsynced Queue Indicator */}
           {user && unsyncedCount > 0 && (

@@ -90,6 +90,8 @@ import {
 } from './constants/categories';
 import { useReminderEngine } from './hooks/useReminderEngine';
 import { usePushNotifications } from './hooks/usePushNotifications';
+import { useOnlineStatus } from './hooks/useOnlineStatus';
+import { reportSyncOutcome } from './utils/onlineStatus';
 import { TopNavBar } from './components/layout/TopNavBar';
 import { Sidebar } from './components/layout/Sidebar';
 import { MonthView } from './components/calendar/MonthView';
@@ -413,6 +415,9 @@ export const App: React.FC = () => {
     setIsSyncing(true);
     try {
       const res = await pullAndReconcileCloudState(uid);
+      // Network-level sync outcome feeds the online/offline badge. A failed
+      // pull marks the app offline; the next successful one marks it online.
+      reportSyncOutcome(res.ok);
       if (res.ok && userIdRef.current === uid) {
         if (res.customCategories) {
           setCustomCategories(res.customCategories);
@@ -447,6 +452,10 @@ export const App: React.FC = () => {
           });
         }
       }
+    } catch (err) {
+      // Fails quietly when offline: no popups, just the offline badge + queue.
+      reportSyncOutcome(false);
+      console.warn('Cloud pull failed:', err);
     } finally {
       if (userIdRef.current === uid) {
         setIsSyncing(false);
@@ -565,6 +574,17 @@ export const App: React.FC = () => {
     }, 15000);
     return () => window.clearInterval(timer);
   }, [userId, unsyncedCount]);
+
+  // When the app goes from offline to online, flush the queued writes using
+  // the existing flush logic (unchanged).
+  const isOnline = useOnlineStatus();
+  const wasOnlineRef = useRef(isOnline);
+  useEffect(() => {
+    if (isOnline && !wasOnlineRef.current && userId) {
+      void flushSyncQueue(userId);
+    }
+    wasOnlineRef.current = isOnline;
+  }, [isOnline, userId]);
 
   const handleRetrySync = useCallback(() => {
     if (!userId) return;

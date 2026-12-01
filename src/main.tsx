@@ -13,9 +13,11 @@ if (
 ) {
   const registerServiceWorker = () => {
     try {
-      navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(() => {
-        // Non-fatal: standalone/push readiness is optional
-      });
+      navigator.serviceWorker
+        .register('/sw.js', { scope: '/', updateViaCache: 'none' })
+        .catch(() => {
+          // Non-fatal: standalone/push readiness is optional
+        });
     } catch {
       // Never break app startup if service worker registration throws
     }

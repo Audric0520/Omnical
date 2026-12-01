@@ -9,6 +9,7 @@ import {
   urlBase64ToUint8Array,
 } from './pushNotifications';
 import { formatReminderTag } from '../hooks/useReminderEngine';
+import { applySwBuildMeta } from '../utils/precacheList';
 import { ReminderCenterPopover } from '../components/notifications/ReminderCenterPopover';
 import type { PushReminderStatus } from '../hooks/usePushNotifications';
 import type { NotificationSettings } from '../types/calendar';
@@ -289,6 +290,11 @@ describe('public/sw.js push and pushsubscriptionchange handlers', () => {
   async function loadServiceWorkerHarness() {
     const fs = await getNodeFs();
     const swSource = fs.readFileSync(repoFileUrl('public/sw.js'), 'utf8');
+    // Simulate the build-time placeholder substitution done by the inline Vite
+    // plugin so the raw worker source is runnable (as the built dist/sw.js is).
+    const runnableSource = applySwBuildMeta(swSource, 'test-build', [
+      '/index.html',
+    ]);
 
     const listeners: Record<string, (event: unknown) => void> = {};
     const showNotification = vi.fn(async () => {});
@@ -318,7 +324,7 @@ describe('public/sw.js push and pushsubscriptionchange handlers', () => {
       },
     };
 
-    const runner = new Function('self', swSource);
+    const runner = new Function('self', runnableSource);
     runner(selfMock);
 
     return {

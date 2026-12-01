@@ -81,7 +81,7 @@ describe('PWA manifest and icons', () => {
     expect(fs.statSync(appleTouchIconUrl).size).toBeGreaterThan(0);
   });
 
-  it('configures index.html and minimal public/sw.js for standalone installability', async () => {
+  it('configures index.html and public/sw.js for standalone installability and offline use', async () => {
     const fs = await getNodeFs();
     const indexHtml = fs.readFileSync(repoFileUrl('index.html'), 'utf8');
     expect(indexHtml).toContain('viewport-fit=cover');
@@ -97,8 +97,18 @@ describe('PWA manifest and icons', () => {
     expect(swJs).toContain('skipWaiting');
     expect(swJs).toContain('clients.claim');
     expect(swJs).toContain("addEventListener('notificationclick'");
-    expect(swJs).not.toContain("addEventListener('fetch'");
-    expect(swJs).not.toContain('caches.');
+    expect(swJs).toContain("addEventListener('push'");
+    expect(swJs).toContain("addEventListener('pushsubscriptionchange'");
+    // Offline caching: fetch handler restricted to same-origin GET requests.
+    expect(swJs).toContain("addEventListener('fetch'");
+    expect(swJs).toContain("request.method !== 'GET'");
+    expect(swJs).toContain('url.origin !== self.location.origin');
+    // Precache placeholders replaced at build time by the inline Vite plugin.
+    expect(swJs).toContain('__OMNICAL_BUILD_ID__');
+    expect(swJs).toContain('__OMNICAL_PRECACHE_URLS__');
+    // Registration skips the HTTP cache so online users always get updates.
+    const mainTsx = fs.readFileSync(repoFileUrl('src/main.tsx'), 'utf8');
+    expect(mainTsx).toContain("updateViaCache: 'none'");
   });
 });
 

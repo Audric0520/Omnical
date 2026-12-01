@@ -183,6 +183,14 @@ export const EventDetailModal: React.FC<EventDetailModalProps> = ({
                     />
                     {cat.label}
                   </span>
+                  {event.syncHold && (
+                    <span
+                      title="This item exists only in this browser and is not synced to your account"
+                      className="inline-flex items-center rounded-full border border-amber-500/50 bg-amber-500/10 px-2.5 py-0.5 text-[11px] font-bold text-theme-text"
+                    >
+                      Not saved to your account
+                    </span>
+                  )}
 
                   {event.isTask && (
                     <button

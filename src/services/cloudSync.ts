@@ -11,6 +11,14 @@ import {
 import { DEFAULT_CATEGORY_TAGS } from '../constants/categories';
 import { sanitizeExceptionDates } from '../utils/calendarMath';
 import {
+  evaluateLocalOnlyDuringPull,
+  isNetworkFetchFailure,
+  isSyncHeld,
+  markCreatedOffline,
+  planEventPersist,
+  stripSyncHold,
+} from '../utils/syncHold';
+import {
   applyStoredEventsPatch,
   loadCustomCategories,
   loadNotificationSettings,
@@ -521,12 +529,78 @@ export async function syncDeleteEventImage(
   }
 }
 
+/**
+ * Local-first persist + sync for one event/task. This is the central path that
+ * every creation/edit flow uses (form save, duplicate, demo scheduling):
+ * held items are stored locally and never queued; items created offline are
+ * flagged `pending` (local-only) instead of being uploaded or queued.
+ */
+export async function persistEventWithHold(
+  userId: string,
+  event: CalendarEvent,
+  options: {
+    includeCreatedAt: boolean;
+    previousImagePath?: string;
+    forceSync?: boolean;
+    online: boolean;
+  }
+): Promise<CalendarEvent> {
+  const plan = planEventPersist(event, {
+    userId,
+    online: options.online,
+    creating: !options.includeCreatedAt,
+    forceSync: options.forceSync,
+  });
+  await putStoredEvent(plan.event);
+  if (!plan.shouldSync) {
+    return plan.event;
+  }
+  return syncUpsertEvent(userId, plan.event, {
+    includeCreatedAt: options.includeCreatedAt,
+    previousImagePath: options.previousImagePath,
+    holdOnNetworkFailure: plan.holdOnNetworkFailure,
+  });
+}
+
+/**
+ * "Save to account" for held items: clears the hold and sends each item once
+ * through the existing sync path (upsert, retry queue, image upload). Used by
+ * the offline-changes prompt and its recovery link.
+ */
+export async function saveHeldItemsToAccount(
+  userId: string,
+  items: CalendarEvent[],
+  options: { online: boolean }
+): Promise<CalendarEvent[]> {
+  const saved: CalendarEvent[] = [];
+  for (const item of items) {
+    const cleared = stripSyncHold(item);
+    const finalEvent = await persistEventWithHold(userId, cleared, {
+      includeCreatedAt: false,
+      forceSync: true,
+      online: options.online,
+    });
+    saved.push(finalEvent);
+  }
+  return saved;
+}
+
 export async function syncUpsertEvent(
   userId: string,
   event: CalendarEvent,
-  options: { includeCreatedAt: boolean; previousImagePath?: string }
+  options: {
+    includeCreatedAt: boolean;
+    previousImagePath?: string;
+    /** Mark the item 'pending' (local-only) if this first upload fails at the network level. */
+    holdOnNetworkFailure?: boolean;
+  }
 ): Promise<CalendarEvent> {
   const queueKey = `event:${event.id}`;
+  // Held items (pending / device-only) never enter the sync path: edits stay
+  // local (already persisted by the caller) and nothing is uploaded or queued.
+  if (isSyncHeld(event)) {
+    return event;
+  }
   const hasLocalBase64 =
     typeof event.imageUrl === 'string' && event.imageUrl.startsWith('data:');
 
@@ -623,6 +697,18 @@ export async function syncUpsertEvent(
     await putStoredEvent(finalEvent);
     return finalEvent;
   } catch (err) {
+    if (
+      options.holdOnNetworkFailure &&
+      isNetworkFetchFailure(err) &&
+      !isSyncHeld(workingEvent)
+    ) {
+      // First-ever upload failed at the network level: treat the item as
+      // created offline — hold it locally instead of queueing it for
+      // automatic upload, so the user decides "Save to your account?".
+      const marked = markCreatedOffline(workingEvent, userId);
+      await putStoredEvent(marked);
+      return marked;
+    }
     console.warn('Event upsert queued for retry:', err);
     const stillHasBase64 =
       typeof workingEvent.imageUrl === 'string' &&
@@ -648,6 +734,11 @@ export async function syncSoftDeleteEvent(
   userId: string,
   event: CalendarEvent
 ): Promise<void> {
+  // Held items (pending / device-only) have no server row: deleting them is a
+  // purely local operation and must never touch Supabase (including Storage).
+  if (isSyncHeld(event)) {
+    return;
+  }
   if (event.imagePath) {
     await syncDeleteEventImage(userId, event.imagePath);
   }
@@ -1337,9 +1428,17 @@ export async function pullAndReconcileCloudState(
         continue;
       }
 
-      if (!owners.events[localEv.id]) {
+      // Held items (pending / device-only) survive pulls untouched and are
+      // never offered to the local-upload flow — the offline-changes prompt
+      // owns them. Everything else behaves exactly as before.
+      const { keep, offerUpload } = evaluateLocalOnlyDuringPull(localEv, {
+        owned: Boolean(owners.events[localEv.id]),
+      });
+      if (keep) {
         mergedEventsList.push(localEv);
-        unuploadedLocalEventIds.add(localEv.id);
+        if (offerUpload) {
+          unuploadedLocalEventIds.add(localEv.id);
+        }
       } else {
         deleteIdSet.add(localEv.id);
         delete owners.events[localEv.id];

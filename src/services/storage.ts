@@ -13,6 +13,7 @@ import {
   TASK_CATEGORY_TAGS,
   resolveTagScope,
 } from '../constants/categories';
+import { sanitizeStoredSyncHoldFields } from '../utils/syncHold';
 
 const LEGACY_DB_NAME = 'ChronoPaletteCalendarDB';
 const DB_NAME = 'ChronoPaletteEventsDB';
@@ -181,7 +182,12 @@ export async function loadStoredEvents(
       const tx = db.transaction(EVENTS_STORE, 'readonly');
       const store = tx.objectStore(EVENTS_STORE);
       const req = store.getAll();
-      req.onsuccess = () => resolve((req.result as CalendarEvent[]) || []);
+      req.onsuccess = () =>
+        resolve(
+          ((req.result as CalendarEvent[]) || []).map(
+            sanitizeStoredSyncHoldFields
+          )
+        );
       req.onerror = () => reject(req.error);
     });
     db.close();
@@ -198,9 +204,12 @@ export async function loadStoredEvents(
     try {
       const raw = localStorage.getItem(LS_KEYS.EVENTS_FALLBACK);
       if (raw) {
-        const parsed = JSON.parse(raw) as CalendarEvent[];
+        const parsed = JSON.parse(raw) as unknown;
+        const safeList = Array.isArray(parsed)
+          ? (parsed as CalendarEvent[]).map(sanitizeStoredSyncHoldFields)
+          : [];
         const { normalized, changed } = normalizeEventsCategories(
-          parsed,
+          safeList,
           knownTags
         );
         if (changed) {

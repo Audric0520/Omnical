@@ -9,6 +9,14 @@ export type ThemeId =
 
 export type ThemeGroup = 'Standard Modes' | 'Kamen Rider OOO' | 'Wednesday' | 'Gengar';
 
+/**
+ * Local-only sync hold for items created offline by a signed-in user.
+ * Never sent to Supabase (see `buildEventUpsertPayload`).
+ * - 'pending': waiting for the user's "Save to your account?" decision.
+ * - 'device-only': the user chose to keep the item on this device.
+ */
+export type SyncHold = 'pending' | 'device-only';
+
 export type RecurrenceRule =
   | 'none'
   | 'daily'
@@ -108,6 +116,16 @@ export interface CalendarEvent {
   completed?: boolean;
   /** Exception dates ("YYYY-MM-DD") excluded from a recurring series. */
   exceptionDates?: string[];
+  /**
+   * Local-only: set when the item was created offline by a signed-in user.
+   * Validated on load (unknown values are ignored). Never sent to Supabase.
+   */
+  syncHold?: SyncHold;
+  /**
+   * Local-only: the user id at creation time, used to scope held items to
+   * their owner. Never sent to Supabase.
+   */
+  holdOwnerId?: string;
   createdAt: string;
   updatedAt: string;
 }

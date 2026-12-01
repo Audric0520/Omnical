@@ -52,7 +52,9 @@ import {
   getPendingSyncCount,
   isLocalUploadDismissed,
   markLocalSettingsModified,
+  persistEventWithHold,
   pullAndReconcileCloudState,
+  saveHeldItemsToAccount,
   subscribeSyncStatus,
   syncSoftDeleteCustomCategory,
   syncSoftDeleteEvent,
@@ -61,6 +63,11 @@ import {
   syncUpsertUserSettings,
   uploadLocalDataToAccount,
 } from './services/cloudSync';
+import {
+  listOwnedHeldItems,
+  markDeviceOnly,
+  shouldShowPrompt,
+} from './utils/syncHold';
 import {
   clearSignedUrlCache,
   ensureSignedUrlsForEvents,
@@ -101,6 +108,7 @@ import { EventFormModal } from './components/modals/EventFormModal';
 import { EventDetailModal } from './components/modals/EventDetailModal';
 import { ThemeStudioModal } from './components/modals/ThemeStudioModal';
 import { LocalDataUploadModal } from './components/modals/LocalDataUploadModal';
+import { OfflineSavePromptModal } from './components/modals/OfflineSavePromptModal';
 import { ConfirmRemoveModal } from './components/modals/ConfirmRemoveModal';
 import { DeleteRecurrenceModal } from './components/modals/DeleteRecurrenceModal';
 import { ReminderToastStack } from './components/notifications/ReminderToastStack';
@@ -156,7 +164,7 @@ function makeDefaultDraft(
 }
 
 export const App: React.FC = () => {
-  const { user } = useAuth();
+  const { user, session, loading: authLoading } = useAuth();
   const userId = user?.id ?? null;
   const userIdRef = useRef<string | null>(userId);
   userIdRef.current = userId;
@@ -375,32 +383,169 @@ export const App: React.FC = () => {
     async (
       event: CalendarEvent,
       includeCreatedAt: boolean,
-      previousImagePath?: string
+      previousImagePath?: string,
+      options?: { forceSync?: boolean }
     ) => {
       const uid = userIdRef.current;
       if (!uid) return;
-      await putStoredEvent(event);
-      const stamped = await syncUpsertEvent(uid, event, {
+      // Central persist path: items created offline are flagged as held
+      // (local-only, never queued/uploaded) and edits to held items stay local.
+      const finalEvent = await persistEventWithHold(uid, event, {
         includeCreatedAt,
         previousImagePath,
+        forceSync: options?.forceSync,
+        online: isOnlineRef.current,
       });
-      if (
-        (stamped.updatedAt !== event.updatedAt ||
-          stamped.imagePath !== event.imagePath ||
-          stamped.imageUrl !== event.imageUrl) &&
-        userIdRef.current === uid
-      ) {
+      if (finalEvent !== event && userIdRef.current === uid) {
         setEvents((prev) =>
-          prev.map((ev) =>
-            ev.id === stamped.id && ev.updatedAt === event.updatedAt
-              ? stamped
-              : ev
-          )
+          prev.map((ev) => (ev.id === finalEvent.id ? finalEvent : ev))
         );
       }
     },
     []
   );
+
+  // ------------------------------------------------ offline-changes prompt
+  // "Save offline changes to your account?" for items created offline by the
+  // signed-in user. Held items are local-only until the user decides; "decide
+  // later" (Escape/backdrop/Keep is NOT decide-later) defers to the next
+  // app start or reconnect.
+  const [offlinePromptItems, setOfflinePromptItems] = useState<
+    CalendarEvent[] | null
+  >(null);
+  const [isSavingOfflineItems, setIsSavingOfflineItems] = useState(false);
+  const [offlineSaveToast, setOfflineSaveToast] = useState<string | null>(
+    null
+  );
+  const offlinePromptOpenRef = useRef(false);
+  const decideLaterRef = useRef(false);
+  const startPromptCheckedRef = useRef(false);
+  const offlinePromptDeferredRef = useRef(false);
+  const sessionRef = useRef(session);
+  sessionRef.current = session;
+  const formModalOpenRef = useRef(formModalOpen);
+  formModalOpenRef.current = formModalOpen;
+
+  const closeOfflinePrompt = useCallback(() => {
+    offlinePromptOpenRef.current = false;
+    setOfflinePromptItems(null);
+  }, []);
+
+  const maybeShowOfflinePrompt = useCallback(async () => {
+    if (offlinePromptOpenRef.current) return;
+    const gate = (pendingCount: number) =>
+      shouldShowPrompt({
+        online: isOnlineRef.current,
+        signedIn: Boolean(userIdRef.current && sessionRef.current),
+        formOpen: formModalOpenRef.current,
+        decideLater: decideLaterRef.current,
+        pendingCount,
+      });
+    if (!gate(1)) {
+      // A form being open merely defers the prompt (retried when it closes);
+      // the other conditions are hard gates for the current trigger.
+      if (
+        isOnlineRef.current &&
+        Boolean(userIdRef.current && sessionRef.current) &&
+        !decideLaterRef.current &&
+        formModalOpenRef.current
+      ) {
+        offlinePromptDeferredRef.current = true;
+      }
+      return;
+    }
+    // Re-read from storage right before showing: another tab may have decided.
+    const fresh = await loadStoredEvents(loadCustomCategories());
+    const items = listOwnedHeldItems(fresh, userIdRef.current);
+    if (
+      items.length === 0 ||
+      !gate(items.length) ||
+      offlinePromptOpenRef.current
+    ) {
+      return;
+    }
+    offlinePromptOpenRef.current = true;
+    setOfflinePromptItems(items);
+  }, []);
+
+  const handleSaveOfflineItems = useCallback(async () => {
+    const items = offlinePromptItems;
+    if (!items || items.length === 0 || isSavingOfflineItems) return;
+    setIsSavingOfflineItems(true);
+    try {
+      const uid = userIdRef.current;
+      if (!uid) return;
+      // Send each held item once through the existing sync path (upsert,
+      // retry queue, "not synced" indicator, image upload).
+      const saved = await saveHeldItemsToAccount(uid, items, {
+        online: isOnlineRef.current,
+      });
+      if (userIdRef.current === uid) {
+        const byId = new Map(saved.map((ev) => [ev.id, ev]));
+        setEvents((prev) =>
+          prev.map((ev) => byId.get(ev.id) ?? ev)
+        );
+      }
+      const savedCount = saved.length;
+      closeOfflinePrompt();
+      setOfflineSaveToast(
+        `Saved ${savedCount} ${savedCount === 1 ? 'item' : 'items'}`
+      );
+      window.setTimeout(() => setOfflineSaveToast(null), 4000);
+    } finally {
+      setIsSavingOfflineItems(false);
+    }
+  }, [offlinePromptItems, isSavingOfflineItems, persistAndSyncEvent, closeOfflinePrompt]);
+
+  const handleKeepOfflineItemsOnDevice = useCallback(() => {
+    const items = offlinePromptItems;
+    if (!items || items.length === 0 || isSavingOfflineItems) return;
+    const uid = userIdRef.current;
+    for (const item of items) {
+      const marked = markDeviceOnly(item, uid);
+      setEvents((prev) =>
+        prev.map((ev) => (ev.id === marked.id ? marked : ev))
+      );
+      void putStoredEvent(marked);
+    }
+    closeOfflinePrompt();
+  }, [offlinePromptItems, isSavingOfflineItems, closeOfflinePrompt]);
+
+  const handleDecideLater = useCallback(() => {
+    if (isSavingOfflineItems) return;
+    decideLaterRef.current = true;
+    closeOfflinePrompt();
+  }, [isSavingOfflineItems, closeOfflinePrompt]);
+
+  const handleOpenOfflineSave = useCallback(() => {
+    const items = listOwnedHeldItems(eventsRef.current, userIdRef.current, {
+      includeDeviceOnly: true,
+    });
+    if (items.length === 0 || offlinePromptOpenRef.current) return;
+    offlinePromptOpenRef.current = true;
+    setOfflinePromptItems(items);
+  }, []);
+
+  const offlineHeldCount = useMemo(
+    () =>
+      listOwnedHeldItems(events, userId, { includeDeviceOnly: true }).length,
+    [events, userId]
+  );
+
+  // Prompt trigger #1: app start, once hydration/auth settled.
+  useEffect(() => {
+    if (!isLoaded || authLoading || startPromptCheckedRef.current) return;
+    startPromptCheckedRef.current = true;
+    void maybeShowOfflinePrompt();
+  }, [isLoaded, authLoading, maybeShowOfflinePrompt]);
+
+  // A form that was blocking the prompt closes → retry the deferred trigger.
+  useEffect(() => {
+    if (!formModalOpen && offlinePromptDeferredRef.current) {
+      offlinePromptDeferredRef.current = false;
+      void maybeShowOfflinePrompt();
+    }
+  }, [formModalOpen, maybeShowOfflinePrompt]);
 
   // Reset any open upload prompt when signed out
   useEffect(() => {
@@ -576,15 +721,22 @@ export const App: React.FC = () => {
   }, [userId, unsyncedCount]);
 
   // When the app goes from offline to online, flush the queued writes using
-  // the existing flush logic (unchanged).
+  // the existing flush logic (unchanged), then trigger the offline-changes
+  // prompt (a "decide later" deferral lifts on reconnect).
   const isOnline = useOnlineStatus();
+  const isOnlineRef = useRef(isOnline);
+  isOnlineRef.current = isOnline;
   const wasOnlineRef = useRef(isOnline);
   useEffect(() => {
-    if (isOnline && !wasOnlineRef.current && userId) {
-      void flushSyncQueue(userId);
+    if (isOnline && !wasOnlineRef.current) {
+      decideLaterRef.current = false;
+      if (userId) {
+        void flushSyncQueue(userId);
+      }
+      void maybeShowOfflinePrompt();
     }
     wasOnlineRef.current = isOnline;
-  }, [isOnline, userId]);
+  }, [isOnline, userId, maybeShowOfflinePrompt]);
 
   const handleRetrySync = useCallback(() => {
     if (!userId) return;
@@ -1406,6 +1558,8 @@ export const App: React.FC = () => {
         notificationSettings={notificationSettings}
         upcomingReminders={upcomingReminders}
         unsyncedCount={unsyncedCount}
+        offlineHeldCount={offlineHeldCount}
+        onOpenOfflineSave={handleOpenOfflineSave}
         isSyncing={isSyncing}
         onRetrySync={handleRetrySync}
         onToggleSidebar={handleToggleSidebar}
@@ -1659,6 +1813,24 @@ export const App: React.FC = () => {
         onUpload={handleConfirmLocalUpload}
         onNotNow={handleDismissLocalUpload}
       />
+
+      {/* Offline-changes prompt: "Save offline changes to your account?" */}
+      <OfflineSavePromptModal
+        isOpen={offlinePromptItems !== null}
+        items={offlinePromptItems ?? []}
+        isSaving={isSavingOfflineItems}
+        onSave={handleSaveOfflineItems}
+        onKeepDevice={handleKeepOfflineItemsOnDevice}
+        onDecideLater={handleDecideLater}
+      />
+      {offlineSaveToast && (
+        <div
+          role="status"
+          className="fixed bottom-5 left-1/2 -translate-x-1/2 z-[60] rounded-xl border border-theme-border bg-theme-surface px-4 py-2.5 text-xs font-bold text-theme-text shadow-theme-lg gpu-layer"
+        >
+          {offlineSaveToast}
+        </div>
+      )}
 
       {/* Animated In-App 10-Minute Reminder Toast Stack */}
       <ReminderToastStack

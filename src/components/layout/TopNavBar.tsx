@@ -50,6 +50,9 @@ interface TopNavBarProps {
   unsyncedCount?: number;
   isSyncing?: boolean;
   onRetrySync?: () => void;
+  /** Pending + device-only items owned by the current user (offline-changes recovery). */
+  offlineHeldCount?: number;
+  onOpenOfflineSave?: () => void;
   onToggleSidebar: () => void;
   onChangeView: (view: CalendarView) => void;
   onNavigatePrev: () => void;
@@ -84,6 +87,8 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
   unsyncedCount = 0,
   isSyncing = false,
   onRetrySync,
+  offlineHeldCount = 0,
+  onOpenOfflineSave,
   onToggleSidebar,
   onChangeView,
   onNavigatePrev,
@@ -453,6 +458,24 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
               onDisableBackgroundReminders={onDisableBackgroundReminders}
             />
           </div>
+
+          {/* Offline-changes recovery — items held on this device only */}
+          {user && offlineHeldCount > 0 && onOpenOfflineSave && (
+            <button
+              type="button"
+              onClick={onOpenOfflineSave}
+              title="Some items are not saved to your account — click to decide"
+              className="inline-flex items-center gap-1 rounded-xl border border-theme-border-strong/45 bg-theme-elevated hover:bg-theme-cell-hover px-2.5 py-1.5 text-[11px] font-bold text-theme-accent transition-colors"
+            >
+              <span className="whitespace-nowrap">
+                {offlineHeldCount}{' '}
+                {offlineHeldCount === 1 ? 'item' : 'items'} only on this device
+                <span className="underline underline-offset-2 ml-1">
+                  · Save to account
+                </span>
+              </span>
+            </button>
+          )}
 
           {/* Offline Badge — device connectivity, independent of the sync queue */}
           {!isOnline && (

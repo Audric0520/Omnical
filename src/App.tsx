@@ -34,6 +34,7 @@ import {
   deleteStoredEvent,
   loadCustomCategories,
   loadNotificationSettings,
+  loadPaletteScope,
   loadStoredEvents,
   loadThemePreferences,
   loadVisibleCategories,
@@ -41,6 +42,7 @@ import {
   putStoredEvent,
   saveCustomCategories,
   saveNotificationSettings,
+  savePaletteScope,
   saveStoredEvents,
   saveThemePreferences,
   saveVisibleCategories,
@@ -87,7 +89,14 @@ import {
 } from './utils/calendarMath';
 import {
   getWeekKey,
+  planPaletteClick,
+  planRemovePeriodTheme,
+  resolveInitialPaletteScope,
   resolveShellTheme,
+  setGlobalThemeInPrefs,
+  setMonthThemeInPrefs,
+  setWeekThemeInPrefs,
+  type PaletteScope,
 } from './utils/themeResolver';
 import {
   buildCategoryMap,
@@ -214,6 +223,20 @@ export const App: React.FC = () => {
 
   const [themePrefs, setThemePrefs] = useState<ThemePreferences>(() =>
     loadThemePreferences()
+  );
+
+  /**
+   * Theme Palettes scope: which target a palette click writes to. Initial
+   * value: the stored choice when valid, else "period" when any week/month
+   * assignment exists and "default" when none do. Local-only (never synced).
+   */
+  const [paletteScope, setPaletteScope] = useState<PaletteScope>(() =>
+    resolveInitialPaletteScope(
+      loadPaletteScope(),
+      Object.keys(themePrefs.weekThemes).length +
+        Object.keys(themePrefs.monthThemes).length >
+        0
+    )
   );
   const [notificationSettings, setNotificationSettings] =
     useState<NotificationSettings>(() => loadNotificationSettings());
@@ -1447,20 +1470,16 @@ export const App: React.FC = () => {
     }
   }, [persistAndSyncEvent]);
 
-  // Theme Assignment Handlers
+  // Theme Assignment Handlers (shared by the Studio, the month-row pickers,
+  // and the Theme Palettes box — one code path for create/update/remove)
   const handleSetGlobalTheme = useCallback((theme: ThemeId) => {
-    setThemePrefs((prev) => ({ ...prev, globalTheme: theme }));
+    setThemePrefs((prev) => setGlobalThemeInPrefs(prev, theme));
     setSettingsDirtyTick((t) => t + 1);
   }, []);
 
   const handleSetMonthTheme = useCallback(
     (monthKey: string, theme: ThemeId | null) => {
-      setThemePrefs((prev) => {
-        const nextMonths = { ...prev.monthThemes };
-        if (theme === null) delete nextMonths[monthKey];
-        else nextMonths[monthKey] = theme;
-        return { ...prev, monthThemes: nextMonths };
-      });
+      setThemePrefs((prev) => setMonthThemeInPrefs(prev, monthKey, theme));
       setSettingsDirtyTick((t) => t + 1);
     },
     []
@@ -1468,16 +1487,52 @@ export const App: React.FC = () => {
 
   const handleSetWeekTheme = useCallback(
     (weekKey: string, theme: ThemeId | null) => {
-      setThemePrefs((prev) => {
-        const nextWeeks = { ...prev.weekThemes };
-        if (theme === null) delete nextWeeks[weekKey];
-        else nextWeeks[weekKey] = theme;
-        return { ...prev, weekThemes: nextWeeks };
-      });
+      setThemePrefs((prev) => setWeekThemeInPrefs(prev, weekKey, theme));
       setSettingsDirtyTick((t) => t + 1);
     },
     []
   );
+
+  /**
+   * Theme Palettes box click: writes to the viewed week/month assignment
+   * ("This week"/"This month" scope) or to the default palette ("Default"),
+   * using the exact Studio create/update functions.
+   */
+  const handleSelectPalette = useCallback(
+    (theme: ThemeId) => {
+      const action = planPaletteClick(view, currentDate, paletteScope, theme);
+      if (action.kind === 'week') {
+        handleSetWeekTheme(action.key, theme);
+      } else if (action.kind === 'month') {
+        handleSetMonthTheme(action.key, theme);
+      } else {
+        handleSetGlobalTheme(theme);
+      }
+    },
+    [
+      view,
+      currentDate,
+      paletteScope,
+      handleSetWeekTheme,
+      handleSetMonthTheme,
+      handleSetGlobalTheme,
+    ]
+  );
+
+  const handleRemovePeriodTheme = useCallback(() => {
+    const target = planRemovePeriodTheme(view, currentDate, themePrefs);
+    if (!target) return;
+    if (target.kind === 'week') {
+      handleSetWeekTheme(target.key, null);
+    } else {
+      handleSetMonthTheme(target.key, null);
+    }
+  }, [view, currentDate, themePrefs, handleSetWeekTheme, handleSetMonthTheme]);
+
+  const handlePaletteScopeChange = useCallback((scope: PaletteScope) => {
+    setPaletteScope(scope);
+    savePaletteScope(scope);
+  }, []);
 
   const handleApplySplitWeekDemo = useCallback((monthDate: Date) => {
     const weeks = getMonthWeeks(monthDate);
@@ -1618,7 +1673,12 @@ export const App: React.FC = () => {
           onSetScopeFilter={handleSetScopeFilter}
           onAddCustomCategory={handleAddCustomCategory}
           onDeleteCustomCategory={handleDeleteCustomCategory}
-          onSetGlobalTheme={handleSetGlobalTheme}
+          view={view}
+          activeTheme={shellResolved.theme}
+          paletteScope={paletteScope}
+          onPaletteScopeChange={handlePaletteScopeChange}
+          onSelectPalette={handleSelectPalette}
+          onRemovePeriodTheme={handleRemovePeriodTheme}
           onOpenThemeStudio={() => setThemeStudioOpen(true)}
           onApplySplitWeekDemo={() => handleApplySplitWeekDemo(currentDate)}
         />

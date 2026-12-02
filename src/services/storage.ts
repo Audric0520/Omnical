@@ -14,6 +14,7 @@ import {
   resolveTagScope,
 } from '../constants/categories';
 import { sanitizeStoredSyncHoldFields } from '../utils/syncHold';
+import type { PaletteScope } from '../utils/themeResolver';
 
 const LEGACY_DB_NAME = 'ChronoPaletteCalendarDB';
 const DB_NAME = 'ChronoPaletteEventsDB';
@@ -30,6 +31,8 @@ const LS_KEYS = {
   VISIBLE_CATEGORIES: 'chronopalette_visible_categories_v3',
   /** Which item types are rendered on the calendar (events / tasks). */
   VISIBLE_SCOPES: 'chronopalette_visible_scopes_v3',
+  /** Last Theme Palettes scope choice ("This week"/"This month" vs "Default"). */
+  PALETTE_SCOPE: 'chronopalette_palette_scope_v1',
 };
 
 const VALID_THEMES = new Set<ThemeId>(['light', 'dark', 'ooo', 'wednesday', 'gengar']);
@@ -376,6 +379,24 @@ export function loadThemePreferences(): ThemePreferences {
 export function saveThemePreferences(prefs: ThemePreferences): void {
   try {
     localStorage.setItem(LS_KEYS.THEME_PREFS, JSON.stringify(prefs));
+  } catch {
+    // Ignore
+  }
+}
+
+/** Last Theme Palettes scope choice; unknown stored values are ignored. */
+export function loadPaletteScope(): PaletteScope | null {
+  try {
+    const raw = localStorage.getItem(LS_KEYS.PALETTE_SCOPE);
+    return raw === 'period' || raw === 'default' ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+export function savePaletteScope(scope: PaletteScope): void {
+  try {
+    localStorage.setItem(LS_KEYS.PALETTE_SCOPE, scope);
   } catch {
     // Ignore
   }

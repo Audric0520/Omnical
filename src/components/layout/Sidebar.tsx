@@ -24,6 +24,7 @@ import {
 } from 'lucide-react';
 import {
   CalendarScopeFilter,
+  CalendarView,
   CategoryScope,
   CategoryTag,
   EventCategory,
@@ -32,6 +33,10 @@ import {
   ThemePreferences,
 } from '../../types/calendar';
 import { getMonthWeeks, getOccurrencesForDay } from '../../utils/calendarMath';
+import {
+  hasPeriodAssignment,
+  type PaletteScope,
+} from '../../utils/themeResolver';
 import {
   CategoryMeta,
   PRESET_TAG_SWATCHES,
@@ -60,6 +65,11 @@ interface SidebarProps {
   /** Which item types are drawn on the calendar at all. */
   visibleScopes: CategoryScope[];
   themePrefs: ThemePreferences;
+  /** Current calendar view — scopes the Theme Palettes box to week or month. */
+  view: CalendarView;
+  /** Theme actually displayed for the viewed week/month (palette highlight). */
+  activeTheme: ThemeId;
+  paletteScope: PaletteScope;
   onCloseMobileDrawer: () => void;
   onCreateEvent: () => void;
   onSelectMiniDate: (date: Date) => void;
@@ -72,7 +82,11 @@ interface SidebarProps {
     scope?: CategoryScope
   ) => CategoryTag;
   onDeleteCustomCategory: (id: string) => void;
-  onSetGlobalTheme: (theme: ThemeId) => void;
+  /** Palette click: viewed week/month assignment or the default palette. */
+  onSelectPalette: (theme: ThemeId) => void;
+  onPaletteScopeChange: (scope: PaletteScope) => void;
+  /** Deletes only the viewed week/month's own assignment (Studio's remove fn). */
+  onRemovePeriodTheme: () => void;
   onOpenThemeStudio: () => void;
   onApplySplitWeekDemo: () => void;
 }
@@ -332,6 +346,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
   visibleCategories,
   visibleScopes,
   themePrefs,
+  view,
+  activeTheme,
+  paletteScope,
   onCloseMobileDrawer,
   onCreateEvent,
   onSelectMiniDate,
@@ -340,7 +357,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onSetScopeFilter,
   onAddCustomCategory,
   onDeleteCustomCategory,
-  onSetGlobalTheme,
+  onSelectPalette,
+  onPaletteScopeChange,
+  onRemovePeriodTheme,
   onOpenThemeStudio,
   onApplySplitWeekDemo,
 }) => {
@@ -594,14 +613,60 @@ export const Sidebar: React.FC<SidebarProps> = ({
             </button>
           </div>
 
+          {/* Scope switch: write to the viewed week/month's assignment or to
+              the default palette (used when no schedule applies) */}
+          <div className="grid grid-cols-2 gap-1 rounded-xl border border-theme-border bg-theme-surface p-0.5">
+            {(
+              [
+                {
+                  id: 'period' as const,
+                  label: view === 'month' ? 'This month' : 'This week',
+                },
+                { id: 'default' as const, label: 'Default' },
+              ] as { id: PaletteScope; label: string }[]
+            ).map((opt) => {
+              const active = paletteScope === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => onPaletteScopeChange(opt.id)}
+                  aria-pressed={active}
+                  title={
+                    opt.id === 'default'
+                      ? 'Used for weeks and months that have no theme of their own.'
+                      : undefined
+                  }
+                  style={
+                    active
+                      ? {
+                          backgroundColor: 'var(--t-accent)',
+                          color: 'var(--t-accent-contrast)',
+                        }
+                      : undefined
+                  }
+                  className={`rounded-lg px-2 py-1 text-[11px] font-bold transition-colors ${
+                    active
+                      ? 'shadow-sm'
+                      : 'text-theme-text-secondary hover:text-theme-text hover:bg-theme-cell-hover'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+
           <div className="grid grid-cols-2 gap-1.5">
             {THEME_LIST.map((t) => {
-              const active = themePrefs.globalTheme === t.id;
+              // Highlight the palette actually displayed for the viewed
+              // week/month (assigned or default) — never a stale selection.
+              const active = activeTheme === t.id;
               return (
                 <button
                   key={t.id}
                   type="button"
-                  onClick={() => onSetGlobalTheme(t.id)}
+                  onClick={() => onSelectPalette(t.id)}
                   className={`flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-left text-[11px] font-bold transition-all ${
                     active
                       ? 'border-theme-accent bg-theme-accent-soft text-theme-text ring-1 ring-theme-accent/40'
@@ -615,6 +680,24 @@ export const Sidebar: React.FC<SidebarProps> = ({
               );
             })}
           </div>
+
+          {/* Remove the viewed week/month's OWN assignment (falls back to the
+              month or default). Shown only when such an assignment exists. */}
+          {hasPeriodAssignment(view, currentDate, themePrefs) && (
+            <button
+              type="button"
+              onClick={() => {
+                onRemovePeriodTheme();
+                onCloseMobileDrawer();
+              }}
+              className="w-full inline-flex items-center justify-center gap-1.5 rounded-xl border border-theme-border-strong/50 bg-theme-surface hover:bg-theme-cell-hover px-3 py-2 text-[11px] font-bold text-theme-text-secondary hover:text-theme-text transition-colors"
+            >
+              <X className="w-3.5 h-3.5" />
+              {view === 'month'
+                ? "Remove this month's theme"
+                : "Remove this week's theme"}
+            </button>
+          )}
 
           <button
             type="button"

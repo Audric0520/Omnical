@@ -125,7 +125,12 @@ function renderSidebar(isOpen = true, isMobileDrawerOpen = false): string {
         scope: 'event',
       })}
       onDeleteCustomCategory={noop}
-      onSetGlobalTheme={noop}
+      view="week"
+      activeTheme="light"
+      paletteScope="default"
+      onSelectPalette={noop}
+      onPaletteScopeChange={noop}
+      onRemovePeriodTheme={noop}
       onOpenThemeStudio={noop}
       onApplySplitWeekDemo={noop}
     />

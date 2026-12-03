@@ -148,10 +148,12 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
           categoryMap,
           ev.isTask ? 'task' : 'event'
         ).label;
+        const description = occ.description ?? ev.description;
+        const location = occ.location ?? ev.location;
         return (
           ev.title.toLowerCase().includes(q) ||
-          ev.description.toLowerCase().includes(q) ||
-          ev.location.toLowerCase().includes(q) ||
+          description.toLowerCase().includes(q) ||
+          location.toLowerCase().includes(q) ||
           catLabel.toLowerCase().includes(q)
         );
       })

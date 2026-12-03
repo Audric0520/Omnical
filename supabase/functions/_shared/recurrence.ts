@@ -12,8 +12,14 @@ export type CustomRepeatEndType = 'never' | 'on' | 'after';
 
 export interface DayScheduleEntry {
   weekday: number;
-  start: string;
-  end: string;
+  /** Local "HH:mm" start time for this weekday (optional). */
+  start?: string;
+  /** Local "HH:mm" end time for this weekday (optional, after `start`). */
+  end?: string;
+  /** Optional per-day description override (empty/missing = event's value). */
+  description?: string;
+  /** Optional per-day location override (empty/missing = event's value). */
+  location?: string;
 }
 
 export interface CustomRecurrenceConfig {
@@ -38,6 +44,8 @@ export interface RecurrenceEventInput {
   exceptionDates?: string[];
   isTask?: boolean;
   completed?: boolean;
+  description?: string;
+  location?: string;
 }
 
 export interface SanitizedDaySchedule {
@@ -45,6 +53,34 @@ export interface SanitizedDaySchedule {
   startMins: number;
   endMins: number;
 }
+
+/**
+ * A daySchedule entry after validation. Times are `null` when the entry has
+ * no usable time pair (details-only entries keep the event's own times).
+ */
+export interface SanitizedDayScheduleEntry {
+  weekday: number;
+  startMins: number | null;
+  endMins: number | null;
+  description?: string;
+  location?: string;
+}
+
+export interface OccurrenceDetails {
+  description: string;
+  location: string;
+}
+
+export interface OccurrenceDetailsSource {
+  description?: unknown;
+  location?: unknown;
+  recurrence?: RecurrenceRule;
+  customRecurrence?: CustomRecurrenceConfig;
+}
+
+/** Main event fields have no UI limit; per-day details use these caps. */
+export const MAX_EVENT_DESCRIPTION_LENGTH = 2000;
+export const MAX_EVENT_LOCATION_LENGTH = 200;
 
 export interface WallDateTimeParts {
   year: number;
@@ -68,6 +104,10 @@ export interface WallOccurrence<
   startWallMs: number;
   endWallMs: number;
   isRecurringInstance: boolean;
+  /** Per-day override when present, otherwise the event's own value. */
+  description: string;
+  /** Per-day override when present, otherwise the event's own value. */
+  location: string;
 }
 
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
@@ -320,6 +360,195 @@ export function sanitizeDaySchedule(
   return out;
 }
 
+/**
+ * Trim a free-text override and cap its length. Non-strings and empty
+ * strings become `undefined` ("use the event's own value").
+ */
+export function sanitizeOptionalText(
+  value: unknown,
+  maxChars: number
+): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  if (!Number.isFinite(maxChars) || maxChars <= 0) return trimmed;
+  return trimmed.length > maxChars ? trimmed.slice(0, maxChars) : trimmed;
+}
+
+/**
+ * Validate raw `daySchedule` data from storage/Supabase/Edge rows.
+ *
+ * - Bad weekdays and unusable entries are skipped.
+ * - A missing/invalid time pair only removes the times (the entry may still
+ *   carry details); a bad description/location only removes that field.
+ * - Duplicate weekdays are merged: first usable time pair and first usable
+ *   detail per field win, matching the legacy time-only sanitizer's order.
+ */
+export function sanitizeDayScheduleEntries(
+  daySchedule: unknown
+): SanitizedDayScheduleEntry[] {
+  if (!Array.isArray(daySchedule)) return [];
+  const byWeekday = new Map<number, SanitizedDayScheduleEntry>();
+
+  for (const raw of daySchedule) {
+    if (!raw || typeof raw !== 'object') continue;
+    const entry = raw as Record<string, unknown>;
+    const weekday = entry.weekday;
+    if (
+      typeof weekday !== 'number' ||
+      !Number.isInteger(weekday) ||
+      weekday < 0 ||
+      weekday > 6
+    ) {
+      continue;
+    }
+
+    const startMins = parseHhmmMinutes(entry.start);
+    const endMins = parseHhmmMinutes(entry.end);
+    const hasValidTimePair =
+      startMins !== null && endMins !== null && endMins > startMins;
+    const description = sanitizeOptionalText(
+      entry.description,
+      MAX_EVENT_DESCRIPTION_LENGTH
+    );
+    const location = sanitizeOptionalText(
+      entry.location,
+      MAX_EVENT_LOCATION_LENGTH
+    );
+
+    if (
+      !hasValidTimePair &&
+      description === undefined &&
+      location === undefined
+    ) {
+      // Nothing usable; leave the weekday open for a later valid entry.
+      continue;
+    }
+
+    let target = byWeekday.get(weekday);
+    if (!target) {
+      target = { weekday, startMins: null, endMins: null };
+      byWeekday.set(weekday, target);
+    }
+    if (target.startMins === null && hasValidTimePair) {
+      target.startMins = startMins;
+      target.endMins = endMins;
+    }
+    if (target.description === undefined && description !== undefined) {
+      target.description = description;
+    }
+    if (target.location === undefined && location !== undefined) {
+      target.location = location;
+    }
+  }
+
+  return Array.from(byWeekday.values());
+}
+
+function formatHhmmFromMinutes(totalMins: number): string {
+  const safe = Math.max(0, Math.floor(totalMins));
+  return `${pad2(Math.floor(safe / 60))}:${pad2(safe % 60)}`;
+}
+
+/**
+ * Validate a `customRecurrence` value loaded from local storage or Supabase.
+ * Non-object values become `undefined`; all non-daySchedule fields are kept
+ * as-is. Malformed daySchedule data is normalized without throwing.
+ */
+export function sanitizeCustomRecurrence(
+  raw: unknown
+): CustomRecurrenceConfig | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const source = raw as Record<string, unknown>;
+  const result: CustomRecurrenceConfig = {
+    ...(raw as unknown as CustomRecurrenceConfig),
+  };
+
+  if (!('daySchedule' in source)) return result;
+
+  const entries = sanitizeDayScheduleEntries(source.daySchedule).map(
+    (entry): DayScheduleEntry => {
+      const clean: DayScheduleEntry = { weekday: entry.weekday };
+      if (entry.startMins !== null && entry.endMins !== null) {
+        clean.start = formatHhmmFromMinutes(entry.startMins);
+        clean.end = formatHhmmFromMinutes(entry.endMins);
+      }
+      if (entry.description !== undefined) {
+        clean.description = entry.description;
+      }
+      if (entry.location !== undefined) {
+        clean.location = entry.location;
+      }
+      return clean;
+    }
+  );
+
+  if (entries.length > 0) {
+    result.daySchedule = entries;
+  } else {
+    delete result.daySchedule;
+  }
+  return result;
+}
+
+/**
+ * Whether the expansion's effective unit is "week" for this event, which is
+ * the only case where `daySchedule` (times or details) applies. Mirrors the
+ * unit selection in `expandEventsInWallWindow` so app and Edge Function agree.
+ */
+function isWeeklyDayScheduleApplicable(
+  event: OccurrenceDetailsSource
+): boolean {
+  if (event.recurrence === 'weekly') return true;
+  if (event.recurrence !== 'custom') return false;
+  if (!event.customRecurrence) return true;
+  return event.customRecurrence.unit === 'week';
+}
+
+/**
+ * Resolve the description/location an occurrence should display.
+ *
+ * A per-day entry's non-empty value wins; otherwise the event's own value is
+ * used. `dayScheduleEntries` may be passed pre-sanitized by expansion to avoid
+ * re-validating the schedule for every occurrence.
+ */
+export function resolveOccurrenceDetails(
+  event: OccurrenceDetailsSource,
+  weekday: number,
+  dayScheduleEntries?: readonly SanitizedDayScheduleEntry[]
+): OccurrenceDetails {
+  const eventDescription =
+    typeof event.description === 'string' ? event.description : '';
+  const eventLocation =
+    typeof event.location === 'string' ? event.location : '';
+
+  if (!isWeeklyDayScheduleApplicable(event)) {
+    return { description: eventDescription, location: eventLocation };
+  }
+
+  const entries =
+    dayScheduleEntries ??
+    sanitizeDayScheduleEntries(event.customRecurrence?.daySchedule);
+  const entry = entries.find((item) => item.weekday === weekday);
+  if (!entry) {
+    return { description: eventDescription, location: eventLocation };
+  }
+
+  const entryDescription = sanitizeOptionalText(
+    entry.description,
+    MAX_EVENT_DESCRIPTION_LENGTH
+  );
+  const entryLocation = sanitizeOptionalText(
+    entry.location,
+    MAX_EVENT_LOCATION_LENGTH
+  );
+
+  return {
+    description: entryDescription ?? eventDescription,
+    location: entryLocation ?? eventLocation,
+  };
+}
+
 export function sanitizeExceptionDates(exceptionDates: unknown): string[] {
   if (!Array.isArray(exceptionDates)) return [];
   const out: string[] = [];
@@ -386,6 +615,10 @@ export function expandEventsInWallWindow<TEvent extends RecurrenceEventInput>(
 
       if (baseStartMs <= winEndMs && effectiveEndMs >= winStartMs) {
         const startLocal = formatWallDateTime(baseStart);
+        const details = resolveOccurrenceDetails(
+          event,
+          wallWeekday(baseStart)
+        );
         occurrences.push({
           occurrenceId: `${event.id}::${startLocal}`,
           masterId: event.id,
@@ -397,6 +630,8 @@ export function expandEventsInWallWindow<TEvent extends RecurrenceEventInput>(
           startWallMs: baseStartMs,
           endWallMs: effectiveEndMs,
           isRecurringInstance: false,
+          description: details.description,
+          location: details.location,
         });
       }
       continue;
@@ -474,6 +709,9 @@ export function expandEventsInWallWindow<TEvent extends RecurrenceEventInput>(
           dayScheduleByWeekday.set(entry.weekday, entry);
         }
       }
+      const dayScheduleEntries = sanitizeDayScheduleEntries(
+        event.customRecurrence?.daySchedule
+      );
 
       for (let c = 0; c < maxWeekCycles && !stop; c++) {
         const cycleIdx = startCycle + c;
@@ -487,6 +725,11 @@ export function expandEventsInWallWindow<TEvent extends RecurrenceEventInput>(
         for (const dow of daysOfWeek) {
           const dayCandidate = addWallDays(weekSunday, dow);
           const schedule = dayScheduleByWeekday.get(dow);
+          const details = resolveOccurrenceDetails(
+            event,
+            dow,
+            dayScheduleEntries
+          );
 
           let instStart: WallDateTimeParts;
           let rawInstEnd: WallDateTimeParts;
@@ -571,6 +814,8 @@ export function expandEventsInWallWindow<TEvent extends RecurrenceEventInput>(
                 startCycle > 0 ||
                 emittedTotal > 1 ||
                 instStartMs !== baseStartMs,
+              description: details.description,
+              location: details.location,
             });
           }
         }
@@ -622,6 +867,10 @@ export function expandEventsInWallWindow<TEvent extends RecurrenceEventInput>(
       if (isExceptioned(instStart)) continue;
       if (instEndMs >= winStartMs) {
         const startLocal = formatWallDateTime(instStart);
+        const details = resolveOccurrenceDetails(
+          event,
+          wallWeekday(instStart)
+        );
         occurrences.push({
           occurrenceId: `${event.id}::${startLocal}`,
           masterId: event.id,
@@ -633,6 +882,8 @@ export function expandEventsInWallWindow<TEvent extends RecurrenceEventInput>(
           startWallMs: instStartMs,
           endWallMs: instEndMs,
           isRecurringInstance: idx > 0,
+          description: details.description,
+          location: details.location,
         });
       }
     }

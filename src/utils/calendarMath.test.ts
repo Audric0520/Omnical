@@ -2,12 +2,17 @@ import { describe, it, expect } from 'vitest';
 import {
   countEventOccurrencesUpTo,
   expandEventsInRange,
+  makeDefaultCustomRecurrence,
+  MAX_EVENT_DESCRIPTION_LENGTH,
+  MAX_EVENT_LOCATION_LENGTH,
   parseHhmmMinutes,
-  sanitizeDaySchedule,
-  sanitizeExceptionDates,
   parseLocalDateTime,
   formatLocalDateTime,
-  makeDefaultCustomRecurrence,
+  resolveOccurrenceDetails,
+  sanitizeCustomRecurrence,
+  sanitizeDaySchedule,
+  sanitizeDayScheduleEntries,
+  sanitizeExceptionDates,
 } from './calendarMath';
 import {
   buildEventUpsertPayload,
@@ -557,5 +562,516 @@ describe('Supabase sync row mapping for delete scope', () => {
     expect(() => mapRowToCalendarEvent(row)).not.toThrow();
     const mapped = mapRowToCalendarEvent(row);
     expect(mapped.exceptionDates).toEqual(['2026-11-09']);
+  });
+});
+
+describe('per-day description and location overrides', () => {
+  it('resolves the right description and location per weekday over a 4-week window', () => {
+    const event = makeEvent({
+      description: 'Series notes',
+      location: 'Main Hall',
+      customRecurrence: {
+        daysOfWeek: [MON, SAT],
+        daySchedule: [
+          {
+            weekday: MON,
+            start: '07:30',
+            end: '10:00',
+            description: 'Lab',
+            location: 'Room 204',
+          },
+          {
+            weekday: SAT,
+            start: '08:00',
+            end: '09:00',
+            description: 'Review',
+            location: 'Library',
+          },
+        ],
+      },
+    });
+
+    const occs = expandEventsInRange(
+      [event],
+      parseLocalDateTime('2026-11-02T00:00'),
+      parseLocalDateTime('2026-11-29T23:59')
+    );
+    expect(occs).toHaveLength(8);
+
+    const mondays = occs.filter((o) => o.start.getDay() === MON);
+    const saturdays = occs.filter((o) => o.start.getDay() === SAT);
+    expect(mondays).toHaveLength(4);
+    expect(saturdays).toHaveLength(4);
+
+    for (const o of mondays) {
+      expect(o.description).toBe('Lab');
+      expect(o.location).toBe('Room 204');
+    }
+    for (const o of saturdays) {
+      expect(o.description).toBe('Review');
+      expect(o.location).toBe('Library');
+    }
+  });
+
+  it('falls back to the event values when per-day values are missing or empty', () => {
+    const event = makeEvent({
+      description: 'Series notes',
+      location: 'Main Hall',
+      customRecurrence: {
+        daysOfWeek: [MON, SAT],
+        daySchedule: [
+          {
+            weekday: MON,
+            start: '07:30',
+            end: '10:00',
+            description: '',
+            location: '   ',
+          },
+          { weekday: SAT, start: '08:00', end: '09:00' },
+        ],
+      },
+    });
+
+    const occs = expandEventsInRange([event], rangeStart, rangeEnd);
+    expect(occs).toHaveLength(9);
+    for (const o of occs) {
+      expect(o.description).toBe('Series notes');
+      expect(o.location).toBe('Main Hall');
+    }
+  });
+
+  it('uses the event times for a details-only entry', () => {
+    const event = makeEvent({
+      description: 'Series notes',
+      location: 'Main Hall',
+      customRecurrence: {
+        daysOfWeek: [MON, SAT],
+        daySchedule: [
+          { weekday: MON, description: 'Lab', location: 'Room 204' },
+          { weekday: SAT, start: '08:00', end: '09:00' },
+        ],
+      },
+    });
+
+    const occs = expandEventsInRange([event], rangeStart, rangeEnd);
+    const mondays = occs.filter((o) => o.start.getDay() === MON);
+    const saturdays = occs.filter((o) => o.start.getDay() === SAT);
+
+    for (const o of mondays) {
+      expect(startsAt(o)).toMatchObject({ hhmm: '09:00', endHhmm: '10:00' });
+      expect(o.description).toBe('Lab');
+      expect(o.location).toBe('Room 204');
+    }
+    for (const o of saturdays) {
+      expect(startsAt(o)).toMatchObject({ hhmm: '08:00', endHhmm: '09:00' });
+      expect(o.description).toBe('Series notes');
+      expect(o.location).toBe('Main Hall');
+    }
+  });
+
+  it('ignores malformed, non-string and over-long per-day values safely', () => {
+    const longDescription = 'D'.repeat(MAX_EVENT_DESCRIPTION_LENGTH + 500);
+    const longLocation = 'L'.repeat(MAX_EVENT_LOCATION_LENGTH + 100);
+    const entries = sanitizeDayScheduleEntries([
+      {
+        weekday: 1,
+        start: '07:30',
+        end: '10:00',
+        description: 123,
+        location: ' Room 204 ',
+      },
+      { weekday: 2, description: longDescription, location: longLocation },
+      { weekday: 3, description: '   ', location: null },
+      {
+        weekday: 4,
+        start: 'bad',
+        end: '10:00',
+        description: 'Keep me',
+        location: 42,
+      },
+      {
+        weekday: 5,
+        start: '07:30',
+        end: '07:30',
+        description: 'No times',
+      },
+    ]);
+
+    expect(entries).toEqual([
+      { weekday: 1, startMins: 450, endMins: 600, location: 'Room 204' },
+      {
+        weekday: 2,
+        startMins: null,
+        endMins: null,
+        description: 'D'.repeat(MAX_EVENT_DESCRIPTION_LENGTH),
+        location: 'L'.repeat(MAX_EVENT_LOCATION_LENGTH),
+      },
+      {
+        weekday: 4,
+        startMins: null,
+        endMins: null,
+        description: 'Keep me',
+      },
+      {
+        weekday: 5,
+        startMins: null,
+        endMins: null,
+        description: 'No times',
+      },
+    ]);
+
+    const event = makeEvent({
+      description: 'Series notes',
+      location: 'Main Hall',
+      customRecurrence: {
+        daysOfWeek: [MON, 2, 3, 4, 5],
+        daySchedule: [
+          {
+            weekday: MON,
+            start: '07:30',
+            end: '10:00',
+            description: 123,
+            location: ' Room 204 ',
+          },
+          { weekday: 2, description: longDescription, location: longLocation },
+          { weekday: 3, description: '   ', location: null },
+          {
+            weekday: 4,
+            start: 'bad',
+            end: '10:00',
+            description: 'Keep me',
+            location: 42,
+          },
+          {
+            weekday: 5,
+            start: '07:30',
+            end: '07:30',
+            description: 'No times',
+          },
+        ] as unknown as CustomRecurrenceConfig['daySchedule'],
+      },
+    });
+
+    expect(() =>
+      expandEventsInRange([event], rangeStart, rangeEnd)
+    ).not.toThrow();
+
+    const occs = expandEventsInRange([event], rangeStart, rangeEnd);
+    const monday = occs.find((o) => o.start.getDay() === MON)!;
+    expect(monday.description).toBe('Series notes');
+    expect(monday.location).toBe('Room 204');
+
+    const tuesday = occs.find((o) => o.start.getDay() === 2)!;
+    expect(tuesday.description).toHaveLength(MAX_EVENT_DESCRIPTION_LENGTH);
+    expect(tuesday.location).toHaveLength(MAX_EVENT_LOCATION_LENGTH);
+
+    const wednesday = occs.find((o) => o.start.getDay() === 3)!;
+    expect(wednesday.description).toBe('Series notes');
+    expect(wednesday.location).toBe('Main Hall');
+
+    const thursday = occs.find((o) => o.start.getDay() === 4)!;
+    expect(thursday.description).toBe('Keep me');
+    expect(thursday.location).toBe('Main Hall');
+
+    const friday = occs.find((o) => o.start.getDay() === 5)!;
+    expect(friday.description).toBe('No times');
+    expect(startsAt(friday)).toMatchObject({
+      hhmm: '09:00',
+      endHhmm: '10:00',
+    });
+  });
+});
+
+describe('resolveOccurrenceDetails', () => {
+  const baseEvent = {
+    description: 'Series notes',
+    location: 'Main Hall',
+    recurrence: 'custom' as const,
+    customRecurrence: {
+      interval: 1,
+      unit: 'week' as const,
+      daysOfWeek: [1, 6],
+      endType: 'never' as const,
+      daySchedule: [
+        {
+          weekday: 1,
+          start: '07:30',
+          end: '10:00',
+          description: 'Lab',
+          location: 'Room 204',
+        },
+        { weekday: 6, description: '', location: 'Library' },
+      ],
+    },
+  };
+
+  it('uses per-day values and falls back per field', () => {
+    expect(resolveOccurrenceDetails(baseEvent, 1)).toEqual({
+      description: 'Lab',
+      location: 'Room 204',
+    });
+    expect(resolveOccurrenceDetails(baseEvent, 6)).toEqual({
+      description: 'Series notes',
+      location: 'Library',
+    });
+    expect(resolveOccurrenceDetails(baseEvent, 3)).toEqual({
+      description: 'Series notes',
+      location: 'Main Hall',
+    });
+  });
+
+  it('ignores daySchedule when the effective unit is not week', () => {
+    const daily = { ...baseEvent, recurrence: 'daily' as const };
+    expect(resolveOccurrenceDetails(daily, 1)).toEqual({
+      description: 'Series notes',
+      location: 'Main Hall',
+    });
+
+    const customDaily = {
+      ...baseEvent,
+      customRecurrence: {
+        ...baseEvent.customRecurrence,
+        unit: 'day' as const,
+      },
+    };
+    expect(resolveOccurrenceDetails(customDaily, 1)).toEqual({
+      description: 'Series notes',
+      location: 'Main Hall',
+    });
+  });
+});
+
+describe('sanitizeCustomRecurrence', () => {
+  it('returns undefined for non-object values', () => {
+    expect(sanitizeCustomRecurrence(null)).toBeUndefined();
+    expect(sanitizeCustomRecurrence(undefined)).toBeUndefined();
+    expect(sanitizeCustomRecurrence('nope')).toBeUndefined();
+    expect(sanitizeCustomRecurrence(42)).toBeUndefined();
+    expect(sanitizeCustomRecurrence([])).toBeUndefined();
+  });
+
+  it('keeps valid fields, trims details, and drops only bad fields', () => {
+    const raw = {
+      interval: 2,
+      unit: 'week',
+      daysOfWeek: [1, 6],
+      endType: 'after',
+      occurrences: 10,
+      daySchedule: [
+        {
+          weekday: 1,
+          start: '07:30',
+          end: '10:00',
+          description: '  Lab  ',
+          location: ' Room 204 ',
+        },
+        {
+          weekday: 6,
+          start: 'bad',
+          end: '09:00',
+          description: 123,
+          location: 'Library',
+        },
+        {
+          weekday: 2,
+          start: '08:00',
+          end: '07:00',
+          description: '',
+          location: '',
+        },
+      ],
+    };
+
+    expect(sanitizeCustomRecurrence(raw)).toEqual({
+      interval: 2,
+      unit: 'week',
+      daysOfWeek: [1, 6],
+      endType: 'after',
+      occurrences: 10,
+      daySchedule: [
+        {
+          weekday: 1,
+          start: '07:30',
+          end: '10:00',
+          description: 'Lab',
+          location: 'Room 204',
+        },
+        { weekday: 6, location: 'Library' },
+      ],
+    });
+  });
+
+  it('removes daySchedule when nothing usable remains', () => {
+    expect(
+      sanitizeCustomRecurrence({
+        interval: 1,
+        unit: 'week',
+        endType: 'never',
+        daySchedule: [{ weekday: 9, start: 'bad', description: 1 }, null],
+      })
+    ).toEqual({ interval: 1, unit: 'week', endType: 'never' });
+  });
+
+  it('truncates over-long details', () => {
+    const result = sanitizeCustomRecurrence({
+      interval: 1,
+      unit: 'week',
+      endType: 'never',
+      daySchedule: [
+        {
+          weekday: 1,
+          description: 'D'.repeat(MAX_EVENT_DESCRIPTION_LENGTH + 10),
+          location: 'L'.repeat(MAX_EVENT_LOCATION_LENGTH + 10),
+        },
+      ],
+    });
+    expect(result?.daySchedule?.[0].description).toHaveLength(
+      MAX_EVENT_DESCRIPTION_LENGTH
+    );
+    expect(result?.daySchedule?.[0].location).toHaveLength(
+      MAX_EVENT_LOCATION_LENGTH
+    );
+  });
+});
+
+describe('customRecurrence with per-day details round-trip', () => {
+  it('survives JSON serialize/deserialize unchanged', () => {
+    const config: CustomRecurrenceConfig = {
+      interval: 1,
+      unit: 'week',
+      daysOfWeek: [1, 6],
+      daySchedule: [
+        {
+          weekday: 1,
+          start: '07:30',
+          end: '10:00',
+          description: 'Lab',
+          location: 'Room 204',
+        },
+        { weekday: 6, description: 'Review', location: 'Library' },
+      ],
+      endType: 'never',
+      occurrences: 13,
+    };
+
+    const roundTripped = JSON.parse(
+      JSON.stringify(config)
+    ) as CustomRecurrenceConfig;
+    expect(roundTripped).toEqual(config);
+  });
+
+  it('round-trips through the Supabase payload and row mapper', () => {
+    const event = makeEvent({
+      customRecurrence: {
+        daysOfWeek: [1, 6],
+        daySchedule: [
+          {
+            weekday: 1,
+            start: '07:30',
+            end: '10:00',
+            description: 'Lab',
+            location: 'Room 204',
+          },
+          { weekday: 6, description: 'Review', location: 'Library' },
+        ],
+      },
+    });
+
+    const payload = buildEventUpsertPayload(event, {
+      includeCreatedAt: true,
+      deletedAt: null,
+    });
+    expect(payload.custom_recurrence).toEqual(event.customRecurrence);
+
+    const row: Parameters<typeof mapRowToCalendarEvent>[0] = {
+      id: payload.id,
+      title: payload.title,
+      start_local: payload.start_local,
+      end_local: payload.end_local,
+      all_day: payload.all_day,
+      category: payload.category,
+      location: payload.location,
+      description: payload.description,
+      recurrence: payload.recurrence,
+      recurrence_until: payload.recurrence_until,
+      custom_recurrence: payload.custom_recurrence,
+      exception_dates: payload.exception_dates,
+      image_url: payload.image_url,
+      image_path: payload.image_path,
+      image_name: payload.image_name,
+      is_task: payload.is_task,
+      completed: payload.completed,
+      created_at: payload.created_at,
+      deleted_at: payload.deleted_at,
+    };
+
+    const mapped = mapRowToCalendarEvent(row);
+    expect(mapped.customRecurrence).toEqual(event.customRecurrence);
+  });
+});
+
+describe('delete scopes keep per-day details', () => {
+  const event = makeEvent({
+    description: 'Series notes',
+    location: 'Main Hall',
+    customRecurrence: {
+      daysOfWeek: [MON, SAT],
+      daySchedule: [
+        {
+          weekday: MON,
+          start: '07:30',
+          end: '10:00',
+          description: 'Lab',
+          location: 'Room 204',
+        },
+        {
+          weekday: SAT,
+          start: '08:00',
+          end: '09:00',
+          description: 'Review',
+          location: 'Library',
+        },
+      ],
+    },
+  });
+
+  it('"This event" (exceptionDates) leaves daySchedule details intact', () => {
+    const updated: CalendarEvent = {
+      ...event,
+      exceptionDates: ['2026-11-09'],
+    };
+
+    expect(updated.customRecurrence?.daySchedule).toEqual(
+      event.customRecurrence?.daySchedule
+    );
+
+    const occs = expandEventsInRange([updated], rangeStart, rangeEnd);
+    const monday = occs.find((o) => o.start.getDay() === MON)!;
+    expect(monday.description).toBe('Lab');
+    expect(monday.location).toBe('Room 204');
+  });
+
+  it('"This and following" (recurrenceUntil) leaves daySchedule details intact', () => {
+    const updated: CalendarEvent = {
+      ...event,
+      recurrenceUntil: '2026-11-15',
+      exceptionDates: undefined,
+    };
+
+    expect(updated.customRecurrence?.daySchedule).toEqual(
+      event.customRecurrence?.daySchedule
+    );
+
+    const occs = expandEventsInRange([updated], rangeStart, rangeEnd);
+    expect(occs.length).toBeGreaterThan(0);
+    for (const o of occs) {
+      if (o.start.getDay() === MON) {
+        expect(o.description).toBe('Lab');
+        expect(o.location).toBe('Room 204');
+      } else {
+        expect(o.description).toBe('Review');
+        expect(o.location).toBe('Library');
+      }
+    }
   });
 });

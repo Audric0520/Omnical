@@ -37,10 +37,14 @@ export type CustomRepeatEndType = 'never' | 'on' | 'after';
 export interface DayScheduleEntry {
   /** 0 = Sunday .. 6 = Saturday */
   weekday: number;
-  /** Local "HH:mm" start time for this weekday */
-  start: string;
-  /** Local "HH:mm" end time for this weekday (after `start`) */
-  end: string;
+  /** Local "HH:mm" start time for this weekday (optional). */
+  start?: string;
+  /** Local "HH:mm" end time for this weekday (optional, after `start`). */
+  end?: string;
+  /** Optional per-day description override (empty/missing = event's value). */
+  description?: string;
+  /** Optional per-day location override (empty/missing = event's value). */
+  location?: string;
 }
 
 export interface CustomRecurrenceConfig {
@@ -137,6 +141,10 @@ export interface EventOccurrence {
   start: Date;
   end: Date;
   isRecurringInstance: boolean;
+  /** Per-day override when present, otherwise the event's own value. */
+  description: string;
+  /** Per-day override when present, otherwise the event's own value. */
+  location: string;
 }
 
 export interface ThemePreferences {

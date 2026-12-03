@@ -84,7 +84,7 @@ export const EventDetailModal: React.FC<EventDetailModalProps> = ({
   const activeOccurrence = occurrence ?? retainedOccurrence;
   if (!activeOccurrence) return null;
 
-  const { event, start, end } = activeOccurrence;
+  const { event, start, end, description, location } = activeOccurrence;
   const cat = resolveCategoryMeta(
     event.category,
     categoryMap,
@@ -275,25 +275,25 @@ export const EventDetailModal: React.FC<EventDetailModalProps> = ({
                 <span>Automated alert 10 minutes before start</span>
               </div>
 
-              {event.location && (
+              {location && (
                 <div className="flex items-start gap-2.5 text-theme-text text-xs sm:text-sm pt-1 border-t border-theme-border/60">
                   <MapPin className="w-4 h-4 text-theme-accent shrink-0 mt-0.5" />
                   <span className="font-medium break-words">
-                    {event.location}
+                    {location}
                   </span>
                 </div>
               )}
             </div>
 
             {/* Description */}
-            {event.description && (
+            {description && (
               <div className="space-y-1.5">
                 <div className="flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-theme-text-secondary">
                   <AlignLeft className="w-3.5 h-3.5" />
                   Notes &amp; Description
                 </div>
                 <p className="text-xs sm:text-sm text-theme-text leading-relaxed whitespace-pre-wrap rounded-xl border border-theme-border bg-theme-elevated/40 p-3.5">
-                  {event.description}
+                  {description}
                 </p>
               </div>
             )}

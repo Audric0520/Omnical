@@ -565,3 +565,68 @@ describe('send-reminders Edge Function logic', () => {
     ]);
   });
 });
+
+describe('send-reminders per-day location', () => {
+  it('uses the per-day location and falls back to the event location', () => {
+    const rows = [
+      makeEventRow({
+        id: 'per-day-location',
+        title: 'Weekly Lab',
+        start_local: '2026-11-02T09:00',
+        end_local: '2026-11-02T10:00',
+        location: 'Main Hall',
+        recurrence: 'custom',
+        custom_recurrence: {
+          interval: 1,
+          unit: 'week',
+          daysOfWeek: [1, 6],
+          daySchedule: [
+            {
+              weekday: 1,
+              start: '07:30',
+              end: '10:00',
+              description: 'Lab',
+              location: 'Room 204',
+            },
+            {
+              weekday: 6,
+              start: '08:00',
+              end: '09:00',
+              description: 'Review',
+              location: '',
+            },
+          ],
+          endType: 'never',
+        },
+      }),
+    ];
+
+    const mondayDue = findDueOccurrencesForUser(
+      rows,
+      new Date('2026-11-02T07:20:00Z'),
+      'UTC'
+    );
+    expect(mondayDue).toHaveLength(1);
+    const mondayPayload = JSON.parse(
+      buildWebPushPayload(mondayDue[0])
+    ) as { body: string };
+    expect(mondayPayload.body).toContain('Room 204');
+    expect(mondayPayload.body).not.toContain('Main Hall');
+
+    const saturdayDue = findDueOccurrencesForUser(
+      rows,
+      new Date('2026-11-07T07:50:00Z'),
+      'UTC'
+    );
+    expect(saturdayDue).toHaveLength(1);
+    const saturdayPayload = JSON.parse(
+      buildWebPushPayload(saturdayDue[0])
+    ) as { body: string };
+    expect(saturdayPayload.body).toContain('Main Hall');
+
+    const bytes = new TextEncoder().encode(
+      JSON.stringify(mondayPayload)
+    ).length;
+    expect(bytes).toBeLessThan(MAX_PAYLOAD_BYTES);
+  });
+});

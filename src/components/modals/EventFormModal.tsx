@@ -2400,6 +2400,8 @@ export const EventFormModal: React.FC<EventFormModalProps> = ({
         isOpen={customModalOpen}
         startDateStr={view.start}
         endDateStr={view.end}
+        eventDescription={view.description}
+        eventLocation={view.location}
         initialConfig={view.customRecurrence}
         onCancel={() => setCustomModalOpen(false)}
         onDone={handleCustomRecurrenceDone}

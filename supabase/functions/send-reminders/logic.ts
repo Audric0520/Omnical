@@ -2,8 +2,11 @@ import {
   epochMsToWallDateTime,
   expandEventsInWallWindow,
   formatWallDateTime,
+  resolveOccurrenceDetails,
+  sanitizeCustomRecurrence,
   sanitizeExceptionDates,
   wallDateTimeToEpochMs,
+  wallWeekday,
   type CustomRecurrenceConfig,
   type RecurrenceEventInput,
   type RecurrenceRule,
@@ -273,7 +276,7 @@ export function mapDbEventRowToReminderInput(
     location: typeof row.location === 'string' ? row.location : '',
     recurrence,
     recurrenceUntil: row.recurrence_until ?? undefined,
-    customRecurrence: row.custom_recurrence ?? undefined,
+    customRecurrence: sanitizeCustomRecurrence(row.custom_recurrence),
     exceptionDates: exceptionDates.length > 0 ? exceptionDates : undefined,
     isTask: Boolean(row.is_task),
     completed: false,
@@ -346,7 +349,13 @@ export function buildWebPushPayload(
     occurrence.start.minute
   );
   const baseBody = `Starts in 10 min · ${timeLabel}`;
-  const location = occurrence.event.location.trim();
+  // Resolve the per-day location through the same shared function the app
+  // uses for its calendar/detail/reminder surfaces.
+  const { location: resolvedLocation } = resolveOccurrenceDetails(
+    occurrence.event,
+    wallWeekday(occurrence.start)
+  );
+  const location = resolvedLocation.trim();
   let body = location ? `${baseBody} · ${location}` : baseBody;
 
   let payload: WebPushNotificationPayload = { title, body, tag, url };

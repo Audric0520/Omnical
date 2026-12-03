@@ -85,6 +85,7 @@ import {
   formatLocalDateTime,
   getMonthWeeks,
   parseLocalDateTime,
+  sanitizeDayScheduleEntries,
   sanitizeExceptionDates,
 } from './utils/calendarMath';
 import {
@@ -931,11 +932,31 @@ export const App: React.FC = () => {
       if (!visibleCategories.includes(ev.category)) return false;
       if (!q) return true;
       const catLabel = resolveCategoryMeta(ev.category, categoryMap, scope).label;
+      // Match per-day overrides only when expansion would actually use them
+      // for a selected weekday.
+      const cfg = ev.customRecurrence;
+      const scheduleApplies =
+        ev.recurrence === 'weekly' ||
+        (ev.recurrence === 'custom' && (cfg?.unit ?? 'week') === 'week');
+      const baseWeekday = parseLocalDateTime(ev.start).getDay();
+      const scheduledWeekdays =
+        ev.recurrence === 'custom' && cfg?.daysOfWeek?.length
+          ? cfg.daysOfWeek
+          : [baseWeekday];
+      const matchesDayDetails =
+        scheduleApplies &&
+        sanitizeDayScheduleEntries(cfg?.daySchedule).some(
+          (entry) =>
+            scheduledWeekdays.includes(entry.weekday) &&
+            ((entry.description?.toLowerCase().includes(q) ?? false) ||
+              (entry.location?.toLowerCase().includes(q) ?? false))
+        );
       return (
         ev.title.toLowerCase().includes(q) ||
         ev.description.toLowerCase().includes(q) ||
         ev.location.toLowerCase().includes(q) ||
-        catLabel.toLowerCase().includes(q)
+        catLabel.toLowerCase().includes(q) ||
+        matchesDayDetails
       );
     });
   }, [categoryMap, hydratedEvents, searchQuery, visibleCategories, visibleScopes]);

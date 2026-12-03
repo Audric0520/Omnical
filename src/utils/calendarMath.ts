@@ -22,18 +22,34 @@ import {
 } from '../types/calendar';
 import {
   expandEventsInWallWindow,
+  MAX_EVENT_DESCRIPTION_LENGTH,
+  MAX_EVENT_LOCATION_LENGTH,
   parseHhmmMinutes,
+  resolveOccurrenceDetails,
+  sanitizeCustomRecurrence,
   sanitizeDaySchedule,
+  sanitizeDayScheduleEntries,
   sanitizeExceptionDates,
+  sanitizeOptionalText,
+  type OccurrenceDetails,
   type SanitizedDaySchedule,
+  type SanitizedDayScheduleEntry,
   type WallDateTimeParts,
 } from '../../supabase/functions/_shared/recurrence.ts';
 
 export {
+  MAX_EVENT_DESCRIPTION_LENGTH,
+  MAX_EVENT_LOCATION_LENGTH,
   parseHhmmMinutes,
+  resolveOccurrenceDetails,
+  sanitizeCustomRecurrence,
   sanitizeDaySchedule,
+  sanitizeDayScheduleEntries,
   sanitizeExceptionDates,
+  sanitizeOptionalText,
+  type OccurrenceDetails,
   type SanitizedDaySchedule,
+  type SanitizedDayScheduleEntry,
 };
 
 export const SHORT_WEEKDAY_NAMES = [
@@ -213,6 +229,8 @@ export function expandEventsInRange(
       start,
       end: occ.event.allDay ? endOfDay(rawEnd) : rawEnd,
       isRecurringInstance: occ.isRecurringInstance,
+      description: occ.description,
+      location: occ.location,
     };
   });
 }

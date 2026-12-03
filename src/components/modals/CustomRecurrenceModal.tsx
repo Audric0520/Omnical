@@ -10,6 +10,8 @@ import {
 import {
   formatDateInput,
   makeDefaultCustomRecurrence,
+  MAX_EVENT_DESCRIPTION_LENGTH,
+  MAX_EVENT_LOCATION_LENGTH,
   parseHhmmMinutes,
   parseLocalDateTime,
 } from '../../utils/calendarMath';
@@ -24,6 +26,10 @@ interface CustomRecurrenceModalProps {
   startDateStr: string;
   /** Optional event end time ("HH:mm") used to prefill per-day end inputs. */
   endDateStr?: string;
+  /** Event-level description used as the per-day placeholder/fallback. */
+  eventDescription?: string;
+  /** Event-level location used as the per-day placeholder/fallback. */
+  eventLocation?: string;
   initialConfig?: CustomRecurrenceConfig;
   onCancel: () => void;
   onDone: (config: CustomRecurrenceConfig) => void;
@@ -57,6 +63,8 @@ export const CustomRecurrenceModal: React.FC<CustomRecurrenceModalProps> = ({
   isOpen,
   startDateStr,
   endDateStr,
+  eventDescription,
+  eventLocation,
   initialConfig,
   onCancel,
   onDone,
@@ -79,6 +87,12 @@ export const CustomRecurrenceModal: React.FC<CustomRecurrenceModalProps> = ({
     { start: string; end: string }
   >>({});
   const [dayScheduleError, setDayScheduleError] = useState<string | null>(null);
+
+  // Per-day description/location overrides (independent of per-day times)
+  const [perDayDetailsEnabled, setPerDayDetailsEnabled] = useState(false);
+  const [dayDetailInputs, setDayDetailInputs] = useState<
+    Record<number, { description: string; location: string }>
+  >({});
 
   const unitDropdownRef = useRef<HTMLDivElement | null>(null);
   const dateInputRef = useRef<HTMLInputElement | null>(null);
@@ -105,15 +119,20 @@ export const CustomRecurrenceModal: React.FC<CustomRecurrenceModalProps> = ({
     const defaultEnd = (endDateStr?.split('T')[1] ?? defaultStart).slice(0, 5);
 
     const loadedSchedule: Record<number, { start: string; end: string }> = {};
+    const loadedDetails: Record<
+      number,
+      { description: string; location: string }
+    > = {};
+    let hasAnyDetails = false;
     if (base.daySchedule && base.daySchedule.length > 0) {
       for (const entry of base.daySchedule) {
+        if (!entry || typeof entry !== 'object') continue;
         const w = entry.weekday;
+        if (typeof w !== 'number' || w < 0 || w > 6) continue;
+
         const s = entry.start;
         const e = entry.end;
         if (
-          typeof w === 'number' &&
-          w >= 0 &&
-          w <= 6 &&
           typeof s === 'string' &&
           typeof e === 'string' &&
           parseHhmmMinutes(s) !== null &&
@@ -121,12 +140,25 @@ export const CustomRecurrenceModal: React.FC<CustomRecurrenceModalProps> = ({
         ) {
           loadedSchedule[w] = { start: s, end: e };
         }
+
+        const description =
+          typeof entry.description === 'string' ? entry.description : '';
+        const location =
+          typeof entry.location === 'string' ? entry.location : '';
+        if (description.trim() || location.trim()) {
+          loadedDetails[w] = { description, location };
+          hasAnyDetails = true;
+        } else if (!loadedDetails[w]) {
+          loadedDetails[w] = { description: '', location: '' };
+        }
       }
     }
 
     const hasMultiDaySchedule = Object.keys(loadedSchedule).length >= 2;
     setDayTimeInputs(loadedSchedule);
     setPerDayTimesEnabled(hasMultiDaySchedule);
+    setDayDetailInputs(loadedDetails);
+    setPerDayDetailsEnabled(hasAnyDetails);
 
     setUnitMenuOpen(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -145,6 +177,20 @@ export const CustomRecurrenceModal: React.FC<CustomRecurrenceModalProps> = ({
       return next;
     });
   }, [daysOfWeek, startDateStr, endDateStr]);
+
+  // Keep per-day detail inputs aligned with the selected weekdays.
+  useEffect(() => {
+    setDayDetailInputs((prev) => {
+      const next: Record<
+        number,
+        { description: string; location: string }
+      > = {};
+      for (const dow of daysOfWeek) {
+        next[dow] = prev[dow] ?? { description: '', location: '' };
+      }
+      return next;
+    });
+  }, [daysOfWeek]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -208,36 +254,57 @@ export const CustomRecurrenceModal: React.FC<CustomRecurrenceModalProps> = ({
     setDayScheduleError(null);
 
     let daySchedule: DayScheduleEntry[] | undefined;
-    if (
-      perDayTimesEnabled &&
-      unit === 'week' &&
-      daysOfWeek.length >= 2
-    ) {
-      daySchedule = [];
+    const scheduleApplies = unit === 'week' && daysOfWeek.length >= 2;
+    if (scheduleApplies && (perDayTimesEnabled || perDayDetailsEnabled)) {
+      const entries: DayScheduleEntry[] = [];
       for (const dow of daysOfWeek) {
-        const current = dayTimeInputs[dow];
-        if (!current) continue;
-        const startMins = parseHhmmMinutes(current.start);
-        const endMins = parseHhmmMinutes(current.end);
-        if (startMins === null || endMins === null) {
-          setDayScheduleError(
-            'Please enter a valid start and end time for each selected day.'
-          );
-          return;
+        const entry: DayScheduleEntry = { weekday: dow };
+        let hasContent = false;
+
+        if (perDayTimesEnabled) {
+          const current = dayTimeInputs[dow];
+          if (current) {
+            const startMins = parseHhmmMinutes(current.start);
+            const endMins = parseHhmmMinutes(current.end);
+            if (startMins === null || endMins === null) {
+              setDayScheduleError(
+                'Please enter a valid start and end time for each selected day.'
+              );
+              return;
+            }
+            if (endMins <= startMins) {
+              setDayScheduleError(
+                'End time must be after start time for each day.'
+              );
+              return;
+            }
+            entry.start = current.start;
+            entry.end = current.end;
+            hasContent = true;
+          }
         }
-        if (endMins <= startMins) {
-          setDayScheduleError(
-            'End time must be after start time for each day.'
-          );
-          return;
+
+        if (perDayDetailsEnabled) {
+          const detail = dayDetailInputs[dow];
+          const description = (detail?.description ?? '')
+            .trim()
+            .slice(0, MAX_EVENT_DESCRIPTION_LENGTH);
+          const location = (detail?.location ?? '')
+            .trim()
+            .slice(0, MAX_EVENT_LOCATION_LENGTH);
+          if (description) {
+            entry.description = description;
+            hasContent = true;
+          }
+          if (location) {
+            entry.location = location;
+            hasContent = true;
+          }
         }
-        daySchedule.push({
-          weekday: dow,
-          start: current.start,
-          end: current.end,
-        });
+
+        if (hasContent) entries.push(entry);
       }
-      if (daySchedule.length === 0) daySchedule = undefined;
+      if (entries.length > 0) daySchedule = entries;
     }
 
     onDone({
@@ -529,6 +596,120 @@ export const CustomRecurrenceModal: React.FC<CustomRecurrenceModalProps> = ({
                     )}
                   </div>
                 )}
+
+                {/* Independent per-day description/location overrides */}
+                <div className="mt-4">
+                  <div
+                    role="checkbox"
+                    aria-checked={perDayDetailsEnabled}
+                    tabIndex={0}
+                    onClick={() => setPerDayDetailsEnabled((p) => !p)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        setPerDayDetailsEnabled((p) => !p);
+                      }
+                    }}
+                    className="flex items-center gap-2 cursor-pointer select-none"
+                  >
+                    <span
+                      className={`w-5 h-5 rounded border-2 flex items-center justify-center shrink-0 transition-colors ${
+                        perDayDetailsEnabled
+                          ? 'border-theme-accent bg-theme-accent text-theme-accent-contrast'
+                          : 'border-theme-text-muted'
+                      }`}
+                    >
+                      {perDayDetailsEnabled && (
+                        <span
+                          style={{ backgroundColor: 'var(--t-accent-contrast)' }}
+                          className="w-2.5 h-2.5 rounded-full"
+                        />
+                      )}
+                    </span>
+                    <span className="text-sm font-medium text-theme-text">
+                      Set different description and location per day
+                    </span>
+                  </div>
+
+                  {perDayDetailsEnabled && (
+                    <div className="mt-3 space-y-3">
+                      <p className="text-xs text-theme-text-muted">
+                        Leave empty to use the event's own.
+                      </p>
+                      {daysOfWeek.map((dow) => {
+                        const day = WEEKDAY_PILLS.find(
+                          (d) => d.index === dow
+                        );
+                        const current = dayDetailInputs[dow] ?? {
+                          description: '',
+                          location: '',
+                        };
+                        return (
+                          <div
+                            key={dow}
+                            className="rounded-xl border border-theme-border/70 bg-theme-elevated/40 p-2.5 space-y-2"
+                          >
+                            <div className="text-xs font-semibold text-theme-text-secondary">
+                              {day?.full}
+                            </div>
+                            <label className="block">
+                              <span className="mb-1 block text-[11px] font-medium text-theme-text-muted">
+                                Description
+                              </span>
+                              <input
+                                type="text"
+                                aria-label={`${day?.full} description`}
+                                value={current.description}
+                                maxLength={MAX_EVENT_DESCRIPTION_LENGTH}
+                                onChange={(e) =>
+                                  setDayDetailInputs((prev) => ({
+                                    ...prev,
+                                    [dow]: {
+                                      ...prev[dow],
+                                      description: e.target.value,
+                                    },
+                                  }))
+                                }
+                                placeholder={
+                                  eventDescription?.trim()
+                                    ? eventDescription
+                                    : 'Add description'
+                                }
+                                className="w-full rounded-lg border border-theme-border bg-theme-surface px-2.5 py-1.5 text-xs text-theme-text placeholder:text-theme-text-muted focus:outline-none focus:border-theme-border-strong"
+                              />
+                            </label>
+                            <label className="block">
+                              <span className="mb-1 block text-[11px] font-medium text-theme-text-muted">
+                                Location
+                              </span>
+                              <input
+                                type="text"
+                                aria-label={`${day?.full} location`}
+                                value={current.location}
+                                maxLength={MAX_EVENT_LOCATION_LENGTH}
+                                onChange={(e) =>
+                                  setDayDetailInputs((prev) => ({
+                                    ...prev,
+                                    [dow]: {
+                                      ...prev[dow],
+                                      location: e.target.value,
+                                    },
+                                  }))
+                                }
+                                placeholder={
+                                  eventLocation?.trim()
+                                    ? eventLocation
+                                    : 'Add location'
+                                }
+                                className="w-full rounded-lg border border-theme-border bg-theme-surface px-2.5 py-1.5 text-xs text-theme-text placeholder:text-theme-text-muted focus:outline-none focus:border-theme-border-strong"
+                              />
+                            </label>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
               </div>
             )}
           </div>

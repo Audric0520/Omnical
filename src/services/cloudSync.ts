@@ -9,7 +9,10 @@ import {
   ThemePreferences,
 } from '../types/calendar';
 import { DEFAULT_CATEGORY_TAGS } from '../constants/categories';
-import { sanitizeExceptionDates } from '../utils/calendarMath';
+import {
+  sanitizeCustomRecurrence,
+  sanitizeExceptionDates,
+} from '../utils/calendarMath';
 import {
   evaluateLocalOnlyDuringPull,
   isNetworkFetchFailure,
@@ -453,7 +456,7 @@ export function mapRowToCalendarEvent(
     description: row.description ?? '',
     recurrence,
     recurrenceUntil: row.recurrence_until ?? undefined,
-    customRecurrence: row.custom_recurrence ?? undefined,
+    customRecurrence: sanitizeCustomRecurrence(row.custom_recurrence),
     exceptionDates:
       (() => {
         const cleaned = sanitizeExceptionDates(row.exception_dates);

@@ -14,6 +14,7 @@ import {
   resolveTagScope,
 } from '../constants/categories';
 import { sanitizeStoredSyncHoldFields } from '../utils/syncHold';
+import { sanitizeCustomRecurrence } from '../utils/calendarMath';
 import type { PaletteScope } from '../utils/themeResolver';
 
 const LEGACY_DB_NAME = 'ChronoPaletteCalendarDB';
@@ -144,6 +145,19 @@ function writeFallbackEvents(events: CalendarEvent[]): void {
   }
 }
 
+/**
+ * Validate an event loaded from local storage: local-only sync-hold fields
+ * plus the per-day details inside `customRecurrence.daySchedule`.
+ */
+function sanitizeStoredEvent(event: CalendarEvent): CalendarEvent {
+  const withHold = sanitizeStoredSyncHoldFields(event);
+  if (withHold.customRecurrence === undefined) return withHold;
+  return {
+    ...withHold,
+    customRecurrence: sanitizeCustomRecurrence(withHold.customRecurrence),
+  };
+}
+
 export function loadCustomCategories(): CategoryTag[] {
   try {
     const raw = localStorage.getItem(LS_KEYS.CUSTOM_CATEGORIES);
@@ -187,9 +201,7 @@ export async function loadStoredEvents(
       const req = store.getAll();
       req.onsuccess = () =>
         resolve(
-          ((req.result as CalendarEvent[]) || []).map(
-            sanitizeStoredSyncHoldFields
-          )
+          ((req.result as CalendarEvent[]) || []).map(sanitizeStoredEvent)
         );
       req.onerror = () => reject(req.error);
     });
@@ -209,7 +221,7 @@ export async function loadStoredEvents(
       if (raw) {
         const parsed = JSON.parse(raw) as unknown;
         const safeList = Array.isArray(parsed)
-          ? (parsed as CalendarEvent[]).map(sanitizeStoredSyncHoldFields)
+          ? (parsed as CalendarEvent[]).map(sanitizeStoredEvent)
           : [];
         const { normalized, changed } = normalizeEventsCategories(
           safeList,

@@ -364,10 +364,10 @@ export const DayView: React.FC<DayViewProps> = ({
                     )}
                   </div>
 
-                  {occ.event.location && (
+                  {occ.location && (
                     <div className="mt-1 flex items-center gap-1.5 text-xs text-theme-text-muted truncate">
                       <MapPin className="w-3.5 h-3.5 shrink-0" />
-                      <span className="truncate">{occ.event.location}</span>
+                      <span className="truncate">{occ.location}</span>
                     </div>
                   )}
                 </div>

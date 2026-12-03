@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { addDays, format } from 'date-fns';
 import {
   CalendarEvent,
+  EventOccurrence,
   NotificationSettings,
   ReminderAlert,
   ThemeId,
@@ -58,6 +59,46 @@ function readNotificationPermission(): BrowserPermissionState {
   }
 }
 
+export interface ReminderNotificationContent {
+  title: string;
+  body: string;
+  tag: string;
+}
+
+/** Pure notification text builder (exported for tests). */
+export function buildReminderNotificationContent(
+  alert: ReminderAlert
+): ReminderNotificationContent {
+  const timeStr = format(alert.start, 'h:mm a');
+  const bodyParts = [`Starts in 10 minutes (${timeStr})`];
+  if (alert.location) bodyParts.push(`Location: ${alert.location}`);
+  const title = `Upcoming Event: ${alert.title}`;
+  const body = bodyParts.join(' • ');
+  const tag = alert.eventId
+    ? formatReminderTag(alert.eventId, alert.start)
+    : alert.id;
+  return { title, body, tag };
+}
+
+/** Build an alert from an expanded occurrence, using its resolved details. */
+export function buildReminderAlertFromOccurrence(
+  occ: EventOccurrence,
+  triggeredAt: Date
+): ReminderAlert {
+  return {
+    id: occ.occurrenceId,
+    eventId: occ.masterId,
+    title: occ.event.title,
+    start: occ.start,
+    end: occ.end,
+    location: occ.location,
+    category: occ.event.category,
+    isTask: occ.event.isTask,
+    imageUrl: occ.event.imageUrl,
+    triggeredAt,
+  };
+}
+
 export async function sendReminderNotification(
   alert: ReminderAlert,
   onOpenEventById?: (eventId: string) => void
@@ -71,14 +112,8 @@ export async function sendReminderNotification(
       return false;
     }
 
-    const timeStr = format(alert.start, 'h:mm a');
-    const bodyParts = [`Starts in 10 minutes (${timeStr})`];
-    if (alert.location) bodyParts.push(`Location: ${alert.location}`);
-    const title = `Upcoming Event: ${alert.title}`;
-    const body = bodyParts.join(' • ');
-    const notificationTag = alert.eventId
-      ? formatReminderTag(alert.eventId, alert.start)
-      : alert.id;
+    const { title, body, tag: notificationTag } =
+      buildReminderNotificationContent(alert);
 
     if (
       typeof navigator !== 'undefined' &&
@@ -269,18 +304,9 @@ export function useReminderEngine({
           firedRef.current[occ.occurrenceId] = nowMs;
           mutatedFired = true;
 
-          dispatchAlert({
-            id: occ.occurrenceId,
-            eventId: occ.masterId,
-            title: occ.event.title,
-            start: occ.start,
-            end: occ.end,
-            location: occ.event.location,
-            category: occ.event.category,
-            isTask: occ.event.isTask,
-            imageUrl: occ.event.imageUrl,
-            triggeredAt: new Date(nowMs),
-          });
+          dispatchAlert(
+            buildReminderAlertFromOccurrence(occ, new Date(nowMs))
+          );
         }
       }
 

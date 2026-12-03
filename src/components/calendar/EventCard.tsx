@@ -30,7 +30,7 @@ export const EventCard: React.FC<EventCardProps> = ({
 }) => {
   const [imgFailed, setImgFailed] = useState(false);
   const retriedUrlRef = useRef<string | null>(null);
-  const { event, start, end } = occurrence;
+  const { event, start, end, location } = occurrence;
 
   useEffect(() => {
     setImgFailed(false);
@@ -85,7 +85,7 @@ export const EventCard: React.FC<EventCardProps> = ({
         }`}
         title={`${event.title} • ${cat.label}${
           !event.allDay ? ` (${format(start, 'h:mm a')})` : ' (All day)'
-        }`}
+        }${location ? ` • ${location}` : ''}`}
       >
         {event.isTask && onToggleTaskComplete && (
           <button
@@ -233,10 +233,10 @@ export const EventCard: React.FC<EventCardProps> = ({
           </div>
         )}
 
-        {durationMinutes >= 75 && event.location && !showRichMedia && (
+        {durationMinutes >= 75 && location && !showRichMedia && (
           <div className="flex items-center gap-1 text-[10px] opacity-80 truncate mt-auto">
             <MapPin className="w-2.5 h-2.5 shrink-0" />
-            <span className="truncate">{event.location}</span>
+            <span className="truncate">{location}</span>
           </div>
         )}
       </div>

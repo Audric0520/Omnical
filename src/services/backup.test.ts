@@ -1,12 +1,17 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { CalendarEvent } from '../types/calendar';
 import {
+  BackupExportError,
+  backupStageMessage,
   buildBackup,
   buildBackupFilename,
+  deliverBackupFile,
+  exportLocalBackup,
   formatExportSummary,
   isBackupExternalImageUrl,
   mapBackupEvent,
   parseBackup,
+  type BackupDeliveryDeps,
 } from './backup';
 import { loadSettingsForBackup } from './storage';
 
@@ -370,5 +375,201 @@ describe('formatExportSummary', () => {
     expect(formatExportSummary({ events: 1, tasks: 1 })).toBe(
       'Exported 1 event and 1 task'
     );
+  });
+});
+
+class FakeFile {
+  readonly parts: unknown[];
+  readonly name: string;
+  readonly type?: string;
+
+  constructor(parts: unknown[], name: string, options?: { type?: string }) {
+    this.parts = parts;
+    this.name = name;
+    this.type = options?.type;
+  }
+}
+
+function makeDeliveryHarness() {
+  const anchor = {
+    href: '',
+    download: '',
+    rel: '',
+    click: vi.fn(),
+    remove: vi.fn(),
+  };
+  const body = { appendChild: vi.fn() };
+  const document = {
+    createElement: vi.fn(() => anchor),
+    body,
+  };
+  const url = {
+    createObjectURL: vi.fn(() => 'blob:omnical-test'),
+    revokeObjectURL: vi.fn(),
+  };
+  const scheduled: Array<() => void> = [];
+  const scheduleRevoke = vi.fn((callback: () => void) => {
+    scheduled.push(callback);
+  });
+
+  const deps: BackupDeliveryDeps = {
+    document,
+    url,
+    scheduleRevoke,
+    FileCtor: FakeFile as unknown as typeof File,
+    matchMedia: () => ({ matches: false }),
+  };
+
+  return { anchor, body, document, url, scheduled, scheduleRevoke, deps };
+}
+
+function namedError(name: string, message: string): Error {
+  const error = new Error(message);
+  error.name = name;
+  return error;
+}
+
+describe('backup delivery stages', () => {
+  it('falls back to a Blob download when share rejects with NotAllowedError', async () => {
+    const harness = makeDeliveryHarness();
+    const share = vi.fn(async () => {
+      throw namedError('NotAllowedError', 'User activation expired');
+    });
+    const navigator = { share, canShare: vi.fn(() => true) };
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    const result = await deliverBackupFile('omnical-backup.json', '{}', {
+      ...harness.deps,
+      navigator,
+      matchMedia: (query) => ({
+        matches: query === '(pointer: coarse)',
+      }),
+    });
+
+    expect(result).toBe('downloaded');
+    expect(share).toHaveBeenCalledTimes(1);
+    expect(harness.body.appendChild).toHaveBeenCalledWith(harness.anchor);
+    expect(harness.anchor.click).toHaveBeenCalledTimes(1);
+    expect(harness.anchor.remove).toHaveBeenCalledTimes(1);
+    expect(harness.scheduleRevoke).toHaveBeenCalledWith(
+      expect.any(Function),
+      10_000
+    );
+    expect(harness.url.revokeObjectURL).not.toHaveBeenCalled();
+    expect(errorSpy).toHaveBeenCalled();
+    errorSpy.mockRestore();
+  });
+
+  it('does nothing when share is cancelled with AbortError', async () => {
+    const harness = makeDeliveryHarness();
+    const share = vi.fn(async () => {
+      throw namedError('AbortError', 'User cancelled');
+    });
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    const result = await exportLocalBackup({
+      ...harness.deps,
+      navigator: { share, canShare: vi.fn(() => true) },
+      matchMedia: (query) => ({
+        matches: query === '(pointer: coarse)',
+      }),
+      loadItems: async () => [],
+      loadSettings: () => ({}),
+    });
+
+    expect(result.delivery).toBe('cancelled');
+    expect(harness.url.createObjectURL).not.toHaveBeenCalled();
+    expect(harness.anchor.click).not.toHaveBeenCalled();
+    expect(errorSpy).not.toHaveBeenCalled();
+    errorSpy.mockRestore();
+  });
+
+  it('uses Blob download on desktop even when file sharing is available', async () => {
+    const harness = makeDeliveryHarness();
+    const share = vi.fn(async () => {});
+    const canShare = vi.fn(() => true);
+
+    const result = await deliverBackupFile('omnical-backup.json', '{}', {
+      ...harness.deps,
+      navigator: { share, canShare },
+      matchMedia: () => ({ matches: false }),
+    });
+
+    expect(result).toBe('downloaded');
+    expect(canShare).not.toHaveBeenCalled();
+    expect(share).not.toHaveBeenCalled();
+    expect(harness.anchor.click).toHaveBeenCalledTimes(1);
+  });
+
+  it('uses Blob download when share is unavailable', async () => {
+    const harness = makeDeliveryHarness();
+    const result = await deliverBackupFile('omnical-backup.json', '{}', {
+      ...harness.deps,
+      navigator: { canShare: vi.fn(() => true) },
+      matchMedia: (query) => ({
+        matches: query === '(pointer: coarse)',
+      }),
+    });
+
+    expect(result).toBe('downloaded');
+    expect(harness.anchor.click).toHaveBeenCalledTimes(1);
+  });
+
+  it('revokes the object URL after the delay, not immediately', async () => {
+    const harness = makeDeliveryHarness();
+    await deliverBackupFile('omnical-backup.json', '{}', {
+      ...harness.deps,
+      navigator: null,
+      matchMedia: () => ({ matches: false }),
+    });
+
+    expect(harness.scheduleRevoke).toHaveBeenCalledWith(
+      expect.any(Function),
+      10_000
+    );
+    expect(harness.url.revokeObjectURL).not.toHaveBeenCalled();
+
+    harness.scheduled.forEach((callback) => callback());
+    expect(harness.url.revokeObjectURL).toHaveBeenCalledWith(
+      'blob:omnical-test'
+    );
+  });
+
+  it('surfaces E1 when the build/read step fails', async () => {
+    const failure = new Error('IndexedDB exploded');
+    let caught: unknown;
+    try {
+      await exportLocalBackup({
+        loadItems: async () => {
+          throw failure;
+        },
+        loadSettings: () => ({}),
+      });
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(BackupExportError);
+    expect((caught as BackupExportError).stage).toBe('E1');
+    expect((caught as BackupExportError).cause).toBe(failure);
+    expect(backupStageMessage('E1')).toBe(
+      'Could not export your data (E1). Please try again.'
+    );
+  });
+});
+
+describe('builder resilience', () => {
+  it('skips an item whose property access throws', () => {
+    const bad = {
+      get id(): string {
+        throw new Error('bad getter');
+      },
+    };
+    const backup = buildBackup([bad, makeEvent({ id: 'good' })], {
+      now: NOW,
+    });
+
+    expect(backup.events.map((event) => event.id)).toEqual(['good']);
+    expect(backup.skipped).toBe(1);
   });
 });

@@ -79,9 +79,9 @@ import {
   subscribeSignedUrls,
 } from './services/imageStorage';
 import {
-  buildBackup,
-  buildBackupFilename,
-  deliverBackupFile,
+  BackupExportError,
+  backupStageMessage,
+  exportLocalBackup,
   formatExportSummary,
 } from './services/backup';
 import { useAuth } from './contexts/AuthContext';
@@ -1660,21 +1660,23 @@ export const App: React.FC = () => {
     exportInFlightRef.current = true;
     setIsExportingData(true);
     try {
-      const [rawItems, settings] = await Promise.all([
-        loadStoredEventsForBackup(),
-        Promise.resolve(loadSettingsForBackup()),
-      ]);
-      const backup = buildBackup(rawItems, { settings });
-      const json = JSON.stringify(backup, null, 2);
-      const filename = buildBackupFilename();
-      const delivery = await deliverBackupFile(filename, json);
+      const { delivery, counts } = await exportLocalBackup({
+        loadItems: loadStoredEventsForBackup,
+        loadSettings: loadSettingsForBackup,
+      });
       if (delivery === 'cancelled') return;
-      showExportToast('success', formatExportSummary(backup.counts));
-    } catch {
-      showExportToast(
-        'error',
-        'Could not export your data. Please try again.'
+      showExportToast('success', formatExportSummary(counts));
+    } catch (error) {
+      const stage =
+        error instanceof BackupExportError ? error.stage : ('E1' as const);
+      const cause = error instanceof BackupExportError ? error.cause : error;
+      const name = cause instanceof Error ? cause.name : 'Error';
+      const message = cause instanceof Error ? cause.message : String(cause);
+      console.error(
+        `[OmniCal backup] ${stage} ${name}: ${message}`,
+        cause
       );
+      showExportToast('error', backupStageMessage(stage));
     } finally {
       exportInFlightRef.current = false;
       setIsExportingData(false);

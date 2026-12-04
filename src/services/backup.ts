@@ -402,25 +402,39 @@ export function buildBackup(
   let skipped = 0;
 
   for (const raw of items) {
-    if (isRecord(raw) && isSoftDeleted(raw)) continue;
-    const mapped = mapBackupEvent(raw);
-    if (!mapped) {
+    try {
+      if (isRecord(raw) && isSoftDeleted(raw)) continue;
+      const mapped = mapBackupEvent(raw);
+      if (!mapped) {
+        skipped += 1;
+        continue;
+      }
+      if (seenIds.has(mapped.id)) continue;
+      seenIds.add(mapped.id);
+      events.push(mapped);
+    } catch {
+      // A single unexpected record must never abort the whole backup.
       skipped += 1;
-      continue;
     }
-    if (seenIds.has(mapped.id)) continue;
-    seenIds.add(mapped.id);
-    events.push(mapped);
   }
 
-  const settings = mapBackupSettings(options.settings);
+  let settings: BackupSettings;
+  try {
+    settings = mapBackupSettings(options.settings);
+  } catch {
+    settings = {};
+  }
   const tasks = events.filter((event) => event.isTask === true).length;
+  const now = options.now ?? new Date();
+  const exportedAt = Number.isNaN(now.getTime())
+    ? new Date().toISOString()
+    : now.toISOString();
 
   return {
     app: BACKUP_APP,
     format: BACKUP_FORMAT,
     version: BACKUP_VERSION,
-    exportedAt: (options.now ?? new Date()).toISOString(),
+    exportedAt,
     counts: {
       events: events.length - tasks,
       tasks,
@@ -513,7 +527,113 @@ export function formatExportSummary(counts: {
   return `Exported ${counts.events} ${eventLabel} and ${counts.tasks} ${taskLabel}`;
 }
 
-function isShareCancellation(error: unknown): boolean {
+export type BackupExportStage = 'E1' | 'E2' | 'E3';
+
+export class BackupExportError extends Error {
+  readonly stage: BackupExportStage;
+  readonly cause: unknown;
+
+  constructor(stage: BackupExportStage, cause: unknown) {
+    super(`Backup export failed at ${stage}`);
+    this.name = 'BackupExportError';
+    this.stage = stage;
+    this.cause = cause;
+  }
+}
+
+export function backupStageMessage(stage: BackupExportStage): string {
+  return `Could not export your data (${stage}). Please try again.`;
+}
+
+export interface BackupNavigator {
+  share?: (data: { files: File[]; title?: string }) => Promise<void>;
+  canShare?: (data: { files: File[] }) => boolean;
+  standalone?: boolean;
+}
+
+export interface BackupAnchor {
+  href: string;
+  download: string;
+  rel: string;
+  click: () => void;
+  remove: () => void;
+}
+
+export interface BackupDocument {
+  createElement: (tag: 'a') => BackupAnchor;
+  body: { appendChild: (node: BackupAnchor) => void };
+}
+
+export interface BackupUrlApi {
+  createObjectURL: (blob: Blob) => string;
+  revokeObjectURL: (url: string) => void;
+}
+
+export interface BackupDeliveryDeps {
+  navigator?: BackupNavigator | null;
+  document?: BackupDocument | null;
+  matchMedia?: ((query: string) => { matches: boolean }) | null;
+  url?: BackupUrlApi | null;
+  FileCtor?: typeof File;
+  scheduleRevoke?: (callback: () => void, delayMs: number) => void;
+}
+
+export interface ExportLocalBackupDeps extends BackupDeliveryDeps {
+  loadItems?: () => Promise<unknown[]>;
+  loadSettings?: () => BackupSettings | Promise<BackupSettings>;
+  now?: () => Date;
+}
+
+export interface ExportLocalBackupResult {
+  delivery: BackupDeliveryResult;
+  counts: OmniCalBackup['counts'];
+}
+
+function defaultNavigator(): BackupNavigator | null {
+  return typeof navigator === 'undefined'
+    ? null
+    : (navigator as unknown as BackupNavigator);
+}
+
+function defaultDocument(): BackupDocument | null {
+  return typeof document === 'undefined'
+    ? null
+    : (document as unknown as BackupDocument);
+}
+
+function defaultMatchMedia():
+  | ((query: string) => { matches: boolean })
+  | null {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+    return null;
+  }
+  return (query) => window.matchMedia(query);
+}
+
+function defaultUrlApi(): BackupUrlApi | null {
+  if (
+    typeof URL === 'undefined' ||
+    typeof URL.createObjectURL !== 'function' ||
+    typeof URL.revokeObjectURL !== 'function'
+  ) {
+    return null;
+  }
+  return URL;
+}
+
+function mediaMatches(
+  matchMedia: ((query: string) => { matches: boolean }) | null,
+  query: string
+): boolean {
+  if (!matchMedia) return false;
+  try {
+    return Boolean(matchMedia(query)?.matches);
+  } catch {
+    return false;
+  }
+}
+
+function isAbortError(error: unknown): boolean {
   return (
     typeof error === 'object' &&
     error !== null &&
@@ -522,45 +642,150 @@ function isShareCancellation(error: unknown): boolean {
   );
 }
 
+function errorNameAndMessage(error: unknown): { name: string; message: string } {
+  if (error instanceof Error) {
+    return { name: error.name, message: error.message };
+  }
+  return { name: 'Error', message: String(error) };
+}
+
+function triggerBlobDownload(
+  blob: Blob,
+  filename: string,
+  deps: BackupDeliveryDeps
+): BackupDeliveryResult {
+  const doc = deps.document !== undefined ? deps.document : defaultDocument();
+  const urlApi = deps.url !== undefined ? deps.url : defaultUrlApi();
+  if (!doc || !urlApi) {
+    throw new Error('Browser download APIs are unavailable.');
+  }
+
+  const url = urlApi.createObjectURL(blob);
+  const schedule =
+    deps.scheduleRevoke ??
+    ((callback: () => void, delayMs: number) => {
+      setTimeout(callback, delayMs);
+    });
+
+  let anchor: BackupAnchor | null = null;
+  try {
+    anchor = doc.createElement('a');
+    anchor.href = url;
+    anchor.download = filename;
+    anchor.rel = 'noopener';
+    doc.body.appendChild(anchor);
+    anchor.click();
+  } finally {
+    if (anchor && typeof anchor.remove === 'function') anchor.remove();
+    // Revoking immediately can cancel the download in some browsers.
+    schedule(() => urlApi.revokeObjectURL(url), 10_000);
+  }
+
+  return 'downloaded';
+}
+
 /**
- * Deliver the JSON through the native share sheet when file sharing is
- * available (iOS/Home Screen), otherwise via a temporary download anchor.
+ * Deliver the JSON through the native share sheet only on touch-first devices
+ * or installed Home Screen apps; desktop browsers always use Blob download.
+ * Share failures other than user cancellation fall back to the download.
  */
 export async function deliverBackupFile(
   filename: string,
-  json: string
+  json: string,
+  deps: BackupDeliveryDeps = {}
 ): Promise<BackupDeliveryResult> {
   const blob = new Blob([json], { type: 'application/json' });
+  const nav = deps.navigator !== undefined ? deps.navigator : defaultNavigator();
+  const matchMedia =
+    deps.matchMedia !== undefined ? deps.matchMedia : defaultMatchMedia();
+  const touchFirst = mediaMatches(matchMedia, '(pointer: coarse)');
+  const standalone =
+    nav?.standalone === true ||
+    mediaMatches(matchMedia, '(display-mode: standalone)');
 
-  if (
-    typeof File !== 'undefined' &&
-    typeof navigator !== 'undefined' &&
-    typeof navigator.share === 'function' &&
-    typeof navigator.canShare === 'function'
-  ) {
-    const file = new File([blob], filename, { type: 'application/json' });
-    if (navigator.canShare({ files: [file] })) {
+  if (touchFirst || standalone) {
+    const FileImpl =
+      deps.FileCtor ?? (typeof File !== 'undefined' ? File : undefined);
+    if (
+      nav &&
+      FileImpl &&
+      typeof nav.share === 'function' &&
+      typeof nav.canShare === 'function'
+    ) {
+      let file: File | null = null;
       try {
-        await navigator.share({ files: [file], title: 'OmniCal backup' });
-        return 'shared';
-      } catch (error) {
-        if (isShareCancellation(error)) return 'cancelled';
-        throw error;
+        file = new FileImpl([blob], filename, { type: 'application/json' });
+      } catch {
+        file = null;
+      }
+
+      if (file) {
+        let canShare = false;
+        try {
+          canShare = Boolean(nav.canShare({ files: [file] }));
+        } catch {
+          canShare = false;
+        }
+
+        if (canShare) {
+          try {
+            // Keep this call as close to the click's user activation as
+            // possible; no awaits belong between file creation and share.
+            await nav.share({ files: [file], title: 'OmniCal backup' });
+            return 'shared';
+          } catch (error) {
+            if (isAbortError(error)) return 'cancelled';
+            const { name, message } = errorNameAndMessage(error);
+            console.error(
+              `[OmniCal backup] E3 ${name}: ${message} (share fallback)`,
+              error
+            );
+          }
+        }
       }
     }
   }
 
-  const url = URL.createObjectURL(blob);
+  return triggerBlobDownload(blob, filename, deps);
+}
+
+/**
+ * Run the export in explicit stages so the UI can report E1 (build), E2
+ * (stringify), or E3 (delivery) without losing the original error.
+ */
+export async function exportLocalBackup(
+  deps: ExportLocalBackupDeps = {}
+): Promise<ExportLocalBackupResult> {
+  let backup: OmniCalBackup;
+  let filename: string;
+
   try {
-    const anchor = document.createElement('a');
-    anchor.href = url;
-    anchor.download = filename;
-    anchor.rel = 'noopener';
-    document.body.appendChild(anchor);
-    anchor.click();
-    anchor.remove();
-  } finally {
-    URL.revokeObjectURL(url);
+    const now = deps.now?.() ?? new Date();
+    const loadItems = deps.loadItems ?? (async () => []);
+    const loadSettings = deps.loadSettings ?? (() => ({}));
+    const [items, settings] = await Promise.all([
+      loadItems(),
+      Promise.resolve(loadSettings()),
+    ]);
+    backup = buildBackup(items, { settings, now });
+    filename = buildBackupFilename(
+      Number.isNaN(now.getTime()) ? new Date() : now
+    );
+  } catch (error) {
+    throw new BackupExportError('E1', error);
   }
-  return 'downloaded';
+
+  let json: string;
+  try {
+    json = JSON.stringify(backup, null, 2);
+  } catch (error) {
+    throw new BackupExportError('E2', error);
+  }
+
+  try {
+    const delivery = await deliverBackupFile(filename, json, deps);
+    return { delivery, counts: backup.counts };
+  } catch (error) {
+    throw new BackupExportError('E3', error);
+  }
 }

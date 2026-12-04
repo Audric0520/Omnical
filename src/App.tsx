@@ -35,7 +35,9 @@ import {
   loadCustomCategories,
   loadNotificationSettings,
   loadPaletteScope,
+  loadSettingsForBackup,
   loadStoredEvents,
+  loadStoredEventsForBackup,
   loadThemePreferences,
   loadVisibleCategories,
   loadVisibleScopes,
@@ -76,6 +78,12 @@ import {
   getCachedSignedUrlSnapshot,
   subscribeSignedUrls,
 } from './services/imageStorage';
+import {
+  buildBackup,
+  buildBackupFilename,
+  deliverBackupFile,
+  formatExportSummary,
+} from './services/backup';
 import { useAuth } from './contexts/AuthContext';
 import { unlockAudioOnFirstInteraction } from './services/sound';
 import {
@@ -441,6 +449,13 @@ export const App: React.FC = () => {
   const [offlineSaveToast, setOfflineSaveToast] = useState<string | null>(
     null
   );
+  const [isExportingData, setIsExportingData] = useState(false);
+  const exportInFlightRef = useRef(false);
+  const [exportToast, setExportToast] = useState<{
+    kind: 'success' | 'error';
+    message: string;
+  } | null>(null);
+  const exportToastTimerRef = useRef<number | null>(null);
   const offlinePromptOpenRef = useRef(false);
   const decideLaterRef = useRef(false);
   const startPromptCheckedRef = useRef(false);
@@ -1614,6 +1629,58 @@ export const App: React.FC = () => {
     setSettingsDirtyTick((t) => t + 1);
   }, []);
 
+  const showExportToast = useCallback(
+    (kind: 'success' | 'error', message: string) => {
+      setExportToast({ kind, message });
+      if (exportToastTimerRef.current !== null) {
+        window.clearTimeout(exportToastTimerRef.current);
+      }
+      exportToastTimerRef.current = window.setTimeout(() => {
+        setExportToast(null);
+        exportToastTimerRef.current = null;
+      }, 4000);
+    },
+    []
+  );
+
+  useEffect(() => {
+    return () => {
+      if (exportToastTimerRef.current !== null) {
+        window.clearTimeout(exportToastTimerRef.current);
+      }
+    };
+  }, []);
+
+  /**
+   * Client-only backup: read local records, map an explicit allowlist, then
+   * share/download the JSON. Works logged out and offline.
+   */
+  const handleDownloadData = useCallback(async () => {
+    if (exportInFlightRef.current) return;
+    exportInFlightRef.current = true;
+    setIsExportingData(true);
+    try {
+      const [rawItems, settings] = await Promise.all([
+        loadStoredEventsForBackup(),
+        Promise.resolve(loadSettingsForBackup()),
+      ]);
+      const backup = buildBackup(rawItems, { settings });
+      const json = JSON.stringify(backup, null, 2);
+      const filename = buildBackupFilename();
+      const delivery = await deliverBackupFile(filename, json);
+      if (delivery === 'cancelled') return;
+      showExportToast('success', formatExportSummary(backup.counts));
+    } catch {
+      showExportToast(
+        'error',
+        'Could not export your data. Please try again.'
+      );
+    } finally {
+      exportInFlightRef.current = false;
+      setIsExportingData(false);
+    }
+  }, [showExportToast]);
+
   return (
     <div
       ref={appRootRef}
@@ -1702,6 +1769,8 @@ export const App: React.FC = () => {
           onRemovePeriodTheme={handleRemovePeriodTheme}
           onOpenThemeStudio={() => setThemeStudioOpen(true)}
           onApplySplitWeekDemo={() => handleApplySplitWeekDemo(currentDate)}
+          onDownloadData={handleDownloadData}
+          isExportingData={isExportingData}
         />
 
         <main
@@ -1910,6 +1979,15 @@ export const App: React.FC = () => {
           className="fixed bottom-5 left-1/2 -translate-x-1/2 z-[60] rounded-xl border border-theme-border bg-theme-surface px-4 py-2.5 text-xs font-bold text-theme-text shadow-theme-lg gpu-layer"
         >
           {offlineSaveToast}
+        </div>
+      )}
+
+      {exportToast && (
+        <div
+          role={exportToast.kind === 'error' ? 'alert' : 'status'}
+          className="fixed bottom-20 left-1/2 -translate-x-1/2 z-[60] rounded-xl border border-theme-border bg-theme-surface px-4 py-2.5 text-xs font-bold text-theme-text shadow-theme-lg gpu-layer"
+        >
+          {exportToast.message}
         </div>
       )}
 

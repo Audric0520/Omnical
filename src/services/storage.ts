@@ -551,3 +551,107 @@ export function saveVisibleScopes(scopes: CategoryScope[]): void {
     // Ignore
   }
 }
+
+/**
+ * Read-only raw event source for the backup exporter.
+ *
+ * Unlike `loadStoredEvents`, this intentionally performs no category
+ * normalization, sanitization, or writes: the exporter must see exactly what
+ * is stored so it can count malformed records and preserve the app's shape.
+ */
+export async function loadStoredEventsForBackup(): Promise<unknown[]> {
+  try {
+    const db = await openDatabase();
+    const rows = await new Promise<unknown[]>((resolve, reject) => {
+      const tx = db.transaction(EVENTS_STORE, 'readonly');
+      const store = tx.objectStore(EVENTS_STORE);
+      const req = store.getAll();
+      req.onsuccess = () =>
+        resolve(Array.isArray(req.result) ? (req.result as unknown[]) : []);
+      req.onerror = () => reject(req.error);
+    });
+    db.close();
+    return rows;
+  } catch {
+    try {
+      const raw = localStorage.getItem(LS_KEYS.EVENTS_FALLBACK);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw) as unknown;
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
+}
+
+export interface BackupSettingsSnapshot {
+  themePrefs?: ThemePreferences;
+  customCategories?: CategoryTag[];
+  visibleCategories?: EventCategory[];
+  visibleScopes?: CategoryScope[];
+  paletteScope?: PaletteScope;
+  /** Device-specific permission state is intentionally not exported. */
+  notificationSettings?: {
+    soundEnabled: boolean;
+    desktopEnabled: boolean;
+  };
+}
+
+function readJsonKey(key: string): { present: boolean; value?: unknown } {
+  try {
+    const raw = localStorage.getItem(key);
+    if (raw === null) return { present: false };
+    return { present: true, value: JSON.parse(raw) as unknown };
+  } catch {
+    return { present: true, value: undefined };
+  }
+}
+
+/**
+ * Read only user-owned settings keys. Auth, sync queues, push subscriptions,
+ * fired reminders, and other device/secret state are never touched.
+ */
+export function loadSettingsForBackup(): BackupSettingsSnapshot {
+  const snapshot: BackupSettingsSnapshot = {};
+
+  const theme = readJsonKey(LS_KEYS.THEME_PREFS);
+  if (theme.present && theme.value && typeof theme.value === 'object') {
+    snapshot.themePrefs = sanitizeThemePreferences(theme.value);
+  }
+
+  const customCategories = loadCustomCategories();
+  if (customCategories.length > 0) {
+    snapshot.customCategories = customCategories;
+  }
+
+  const visibleCategories = readJsonKey(LS_KEYS.VISIBLE_CATEGORIES);
+  if (visibleCategories.present && Array.isArray(visibleCategories.value)) {
+    snapshot.visibleCategories = sanitizeVisibleCategories(
+      visibleCategories.value,
+      customCategories
+    );
+  }
+
+  const visibleScopes = readJsonKey(LS_KEYS.VISIBLE_SCOPES);
+  if (visibleScopes.present && Array.isArray(visibleScopes.value)) {
+    snapshot.visibleScopes = sanitizeVisibleScopes(visibleScopes.value);
+  }
+
+  const paletteScope = loadPaletteScope();
+  if (paletteScope) snapshot.paletteScope = paletteScope;
+
+  const notification = readJsonKey(LS_KEYS.NOTIFICATION_SETTINGS);
+  if (
+    notification.present &&
+    notification.value &&
+    typeof notification.value === 'object'
+  ) {
+    const sanitized = sanitizeNotificationSettings(notification.value);
+    snapshot.notificationSettings = {
+      soundEnabled: sanitized.soundEnabled,
+      desktopEnabled: sanitized.desktopEnabled,
+    };
+  }
+
+  return snapshot;
+}

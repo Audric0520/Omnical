@@ -333,19 +333,34 @@ function saveQueue(userId: string, queue: QueuedMutation[]): void {
 }
 
 function enqueueMutation(userId: string, item: QueuedMutation): void {
+  enqueueMutations(userId, [item]);
+}
+
+/** Batch queue writes so a 5,000-item import does not rewrite localStorage per row. */
+function enqueueMutations(userId: string, items: QueuedMutation[]): void {
+  if (items.length === 0) return;
   const queue = loadQueue(userId);
-  const idx = queue.findIndex((q) => q.key === item.key);
-  if (idx >= 0) {
-    queue[idx] = item;
-  } else {
-    queue.push(item);
+  const indexByKey = new Map(queue.map((item, index) => [item.key, index]));
+  for (const item of items) {
+    const idx = indexByKey.get(item.key);
+    if (idx === undefined) {
+      indexByKey.set(item.key, queue.length);
+      queue.push(item);
+    } else {
+      queue[idx] = item;
+    }
   }
   saveQueue(userId, queue);
 }
 
 function dequeueMutationKey(userId: string, key: string): void {
+  dequeueMutationKeys(userId, new Set([key]));
+}
+
+function dequeueMutationKeys(userId: string, keys: ReadonlySet<string>): void {
+  if (keys.size === 0) return;
   const queue = loadQueue(userId);
-  const filtered = queue.filter((q) => q.key !== key);
+  const filtered = queue.filter((q) => !keys.has(q.key));
   if (filtered.length !== queue.length) {
     saveQueue(userId, filtered);
   }
@@ -731,6 +746,250 @@ export async function syncUpsertEvent(
     });
     return event;
   }
+}
+
+
+const IMPORT_SYNC_BATCH_SIZE = 100;
+
+function chunkItems<T>(items: T[], size: number): T[][] {
+  const chunks: T[][] = [];
+  for (let i = 0; i < items.length; i += size) {
+    chunks.push(items.slice(i, i + size));
+  }
+  return chunks;
+}
+
+function yieldToUi(): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, 0);
+  });
+}
+
+function buildEventMutation(
+  event: CalendarEvent,
+  includeCreatedAt: boolean
+): Extract<QueuedMutation, { kind: 'event' }> {
+  const payload = buildEventUpsertPayload(event, {
+    includeCreatedAt,
+    deletedAt: null,
+  });
+  return {
+    kind: 'event',
+    key: `event:${event.id}`,
+    id: event.id,
+    payload,
+    needsMediaUpload: false,
+    queuedAt: new Date().toISOString(),
+  };
+}
+
+export interface BatchEventSyncOptions {
+  includeCreatedAt: boolean;
+  /** New items that should become local-only pending on network failure. */
+  holdOnNetworkFailureIds?: ReadonlySet<string>;
+}
+
+/**
+ * Import-only batched upsert. Payloads use the existing row mapper and retry
+ * queue; callers persist the returned events locally.
+ */
+export async function syncUpsertEventsBatch(
+  userId: string,
+  events: CalendarEvent[],
+  options: BatchEventSyncOptions
+): Promise<CalendarEvent[]> {
+  if (events.length === 0) return [];
+
+  const finalById = new Map<string, CalendarEvent>();
+  const owners = loadOwnersState();
+  let ownersChanged = false;
+
+  for (const chunk of chunkItems(events, IMPORT_SYNC_BATCH_SIZE)) {
+    const payloads = chunk.map((event) =>
+      buildEventUpsertPayload(event, {
+        includeCreatedAt: options.includeCreatedAt,
+        // Restores must clear the server tombstone.
+        deletedAt: null,
+      })
+    );
+
+    if (!supabase || isBrowserOffline()) {
+      enqueueMutations(
+        userId,
+        chunk.map((event) =>
+          buildEventMutation(event, options.includeCreatedAt)
+        )
+      );
+      for (const event of chunk) {
+        finalById.set(event.id, event);
+      }
+      await yieldToUi();
+      continue;
+    }
+
+    try {
+      const { error } = await supabase
+        .from('events')
+        .upsert(payloads, { onConflict: 'user_id,id' });
+      if (error) throw error;
+
+      dequeueMutationKeys(
+        userId,
+        new Set(chunk.map((event) => `event:${event.id}`))
+      );
+      for (const event of chunk) {
+        // defineProperty keeps unusual ids such as "__proto__" as plain keys.
+        Object.defineProperty(owners.events, event.id, {
+          value: userId,
+          enumerable: true,
+          configurable: true,
+          writable: true,
+        });
+        ownersChanged = true;
+        finalById.set(event.id, event);
+      }
+    } catch (err) {
+      const networkFailure = isNetworkFetchFailure(err);
+      const markedForRetry: CalendarEvent[] = [];
+      const queuedMutations: Array<Extract<QueuedMutation, { kind: 'event' }>> =
+        [];
+      for (const event of chunk) {
+        const shouldHold =
+          networkFailure &&
+          Boolean(options.holdOnNetworkFailureIds?.has(event.id)) &&
+          !isSyncHeld(event);
+
+        if (shouldHold) {
+          const marked = markCreatedOffline(event, userId);
+          finalById.set(event.id, marked);
+          markedForRetry.push(marked);
+        } else {
+          queuedMutations.push(
+            buildEventMutation(event, options.includeCreatedAt)
+          );
+          finalById.set(event.id, event);
+        }
+      }
+      enqueueMutations(userId, queuedMutations);
+      if (markedForRetry.length > 0) {
+        await applyStoredEventsPatch(markedForRetry, []);
+      }
+      if (!networkFailure) {
+        console.warn('Batched event upsert queued for retry:', err);
+      }
+    }
+
+    await yieldToUi();
+  }
+
+  if (ownersChanged) {
+    saveOwnersState(owners);
+  }
+
+  return events.map((event) => finalById.get(event.id) ?? event);
+}
+
+export interface PersistEventsBatchOptions {
+  online: boolean;
+  includeCreatedAt?: boolean;
+  /** Ids that are genuinely new; restored/replaced items are edits. */
+  creatingIds?: ReadonlySet<string>;
+  forceSync?: boolean;
+}
+
+/**
+ * Central import persistence path: apply the same `planEventPersist` rules as
+ * the single-item path, write all items in one local transaction, then sync
+ * the eligible items in batches of 100.
+ */
+export async function persistEventsBatchWithHold(
+  userId: string | null,
+  events: CalendarEvent[],
+  options: PersistEventsBatchOptions
+): Promise<CalendarEvent[]> {
+  if (events.length === 0) return [];
+
+  // Logged-out imports are local-only and must never enter the sync queue.
+  if (!userId) {
+    await applyStoredEventsPatch(events, []);
+    return events;
+  }
+
+  // Imported writes supersede any queued create/update/delete for the same
+  // id. In particular, an offline-held restore must not leave an older queued
+  // tombstone behind.
+  dequeueMutationKeys(
+    userId,
+    new Set(events.map((event) => `event:${event.id}`))
+  );
+
+  const plans = events.map((event) =>
+    planEventPersist(event, {
+      userId,
+      online: options.online,
+      creating: options.creatingIds?.has(event.id) ?? true,
+      forceSync: options.forceSync,
+    })
+  );
+
+  const plannedEvents = plans.map((plan) => plan.event);
+  await applyStoredEventsPatch(plannedEvents, []);
+
+  const syncPlans = plans.filter((plan) => plan.shouldSync);
+  if (syncPlans.length === 0) return plannedEvents;
+
+  const holdOnNetworkFailureIds = new Set(
+    syncPlans
+      .filter((plan) => plan.holdOnNetworkFailure)
+      .map((plan) => plan.event.id)
+  );
+
+  const synced = await syncUpsertEventsBatch(
+    userId,
+    syncPlans.map((plan) => plan.event),
+    {
+      includeCreatedAt: options.includeCreatedAt ?? true,
+      holdOnNetworkFailureIds,
+    }
+  );
+  const syncedById = new Map(synced.map((event) => [event.id, event]));
+
+  return plannedEvents.map((event) => syncedById.get(event.id) ?? event);
+}
+
+/**
+ * Read-only lookup used by import preview to identify ids that are tombstoned
+ * in the signed-in account. Never writes and never throws.
+ */
+export async function loadCloudDeletedEventIds(
+  userId: string | null,
+  ids: string[]
+): Promise<Set<string>> {
+  const deleted = new Set<string>();
+  if (!userId || !supabase || isBrowserOffline() || ids.length === 0) {
+    return deleted;
+  }
+
+  const uniqueIds = Array.from(new Set(ids));
+  for (const chunk of chunkItems(uniqueIds, 100)) {
+    try {
+      const { data, error } = await supabase
+        .from('events')
+        .select('id,deleted_at')
+        .in('id', chunk);
+      if (error) throw error;
+      for (const row of (data ?? []) as Array<{
+        id: string;
+        deleted_at: string | null;
+      }>) {
+        if (row.deleted_at) deleted.add(row.id);
+      }
+    } catch (err) {
+      console.warn('Could not check deleted backup items:', err);
+      return deleted;
+    }
+  }
+  return deleted;
 }
 
 export async function syncSoftDeleteEvent(
@@ -1379,6 +1638,10 @@ export async function pullAndReconcileCloudState(
         continue;
       }
 
+      // Active rows include restored rows whose server deleted_at changed
+      // from a timestamp to null. They intentionally take this normal merge
+      // path (new local row, or updated_at comparison) rather than a special
+      // restore branch.
       const serverMapped = mapRowToCalendarEvent(row, localEv);
 
       if (!localEv) {

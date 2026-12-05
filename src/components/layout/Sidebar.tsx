@@ -13,6 +13,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Download,
+  Upload,
   LogIn,
   LogOut,
   Palette,
@@ -93,6 +94,8 @@ interface SidebarProps {
   /** Build and share/download a local JSON backup. */
   onDownloadData?: () => void;
   isExportingData?: boolean;
+  onImportData?: () => void;
+  isImportingData?: boolean;
 }
 
 const MINI_DAYS = ['S', 'M', 'T', 'W', 'T', 'F', 'S'];
@@ -368,6 +371,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onApplySplitWeekDemo,
   onDownloadData,
   isExportingData = false,
+  onImportData,
+  isImportingData = false,
 }) => {
   const [miniMonth, setMiniMonth] = useState<Date>(currentDate);
   const [miniCalendarCollapsed, setMiniCalendarCollapsed] = useState(false);
@@ -873,13 +878,24 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <button
             type="button"
             onClick={onDownloadData}
-            disabled={isExportingData}
+            disabled={isExportingData || isImportingData}
             aria-busy={isExportingData}
             className="w-full inline-flex items-center justify-center gap-1.5 rounded-xl border border-theme-border bg-theme-surface hover:bg-theme-cell-hover disabled:opacity-60 px-3 py-2 text-xs font-bold text-theme-text transition-colors"
             title="Download a JSON backup of your calendar data"
           >
             <Download className="w-3.5 h-3.5 text-theme-accent shrink-0" />
             <span>Download my data</span>
+          </button>
+          <button
+            type="button"
+            onClick={onImportData}
+            disabled={isImportingData || isExportingData}
+            aria-busy={isImportingData}
+            className="w-full inline-flex items-center justify-center gap-1.5 rounded-xl border border-theme-border bg-theme-surface hover:bg-theme-cell-hover disabled:opacity-60 px-3 py-2 text-xs font-bold text-theme-text transition-colors"
+            title="Import a JSON backup made by OmniCal"
+          >
+            <Upload className="w-3.5 h-3.5 text-theme-accent shrink-0" />
+            <span>Import data</span>
           </button>
           <p className="text-[10px] leading-snug text-theme-text-muted">
             This file contains your calendar data. Keep it somewhere private.

@@ -55,8 +55,10 @@ import {
   flushSyncQueue,
   getPendingSyncCount,
   isLocalUploadDismissed,
+  loadCloudDeletedEventIds,
   markLocalSettingsModified,
   persistEventWithHold,
+  persistEventsBatchWithHold,
   pullAndReconcileCloudState,
   saveHeldItemsToAccount,
   subscribeSyncStatus,
@@ -83,7 +85,17 @@ import {
   backupStageMessage,
   exportLocalBackup,
   formatExportSummary,
+  getBackupFileSizeError,
+  parseBackup,
 } from './services/backup';
+import {
+  buildImportPlan,
+  buildImportPreview,
+  formatImportSummary,
+  type ImportConflictMode,
+  type ImportPreview,
+} from './services/importBackup';
+import { ImportDataModal } from './components/modals/ImportDataModal';
 import { useAuth } from './contexts/AuthContext';
 import { unlockAudioOnFirstInteraction } from './services/sound';
 import {
@@ -179,6 +191,31 @@ function makeDefaultDraft(
     isTask: false,
     completed: false,
   };
+}
+
+function readBackupFile(file: File): Promise<string> {
+  if (typeof file.text === 'function') return file.text();
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result ?? ''));
+    reader.onerror = () => reject(reader.error ?? new Error('File read failed'));
+    reader.readAsText(file);
+  });
+}
+
+/** Merge imported rows into the visible local list without dropping others. */
+function mergeImportedEvents(
+  current: CalendarEvent[],
+  imported: CalendarEvent[]
+): CalendarEvent[] {
+  if (imported.length === 0) return current;
+  const incoming = new Map(imported.map((event) => [event.id, event]));
+  const next = current.map((event) => incoming.get(event.id) ?? event);
+  const existingIds = new Set(current.map((event) => event.id));
+  for (const event of imported) {
+    if (!existingIds.has(event.id)) next.push(event);
+  }
+  return next;
 }
 
 export const App: React.FC = () => {
@@ -451,6 +488,15 @@ export const App: React.FC = () => {
   );
   const [isExportingData, setIsExportingData] = useState(false);
   const exportInFlightRef = useRef(false);
+  const [importPreview, setImportPreview] = useState<ImportPreview | null>(
+    null
+  );
+  const [importMode, setImportMode] = useState<ImportConflictMode>('skip');
+  const [importSettings, setImportSettings] = useState(true);
+  const [isImportingData, setIsImportingData] = useState(false);
+  const importInFlightRef = useRef(false);
+  const importFileInputRef = useRef<HTMLInputElement | null>(null);
+  const [importError, setImportError] = useState<string | null>(null);
   const [exportToast, setExportToast] = useState<{
     kind: 'success' | 'error';
     message: string;
@@ -1683,6 +1729,147 @@ export const App: React.FC = () => {
     }
   }, [showExportToast]);
 
+  const handleOpenImport = useCallback(() => {
+    if (exportInFlightRef.current || importInFlightRef.current) return;
+    setImportError(null);
+    importFileInputRef.current?.click();
+  }, []);
+
+  /**
+   * Read-only import preview. Parsing and all lookups happen before any app
+   * state changes that represent imported data, and no storage write occurs.
+   */
+  const handleImportFileSelected = useCallback(
+    async (file: File) => {
+      const sizeError = getBackupFileSizeError(file.size);
+      if (sizeError) {
+        showExportToast('error', sizeError);
+        return;
+      }
+
+      setImportError(null);
+      let parsed: ReturnType<typeof parseBackup>;
+      try {
+        parsed = parseBackup(await readBackupFile(file));
+      } catch (error) {
+        console.error('[OmniCal import] Could not read file:', error);
+        showExportToast(
+          'error',
+          'Could not read this file. Choose another backup.'
+        );
+        return;
+      }
+
+      if (!parsed.ok) {
+        showExportToast('error', parsed.error);
+        return;
+      }
+
+      try {
+        const ids = parsed.importData.events.map((event) => event.id);
+        const [currentItems, cloudDeletedIds] = await Promise.all([
+          loadStoredEventsForBackup(),
+          loadCloudDeletedEventIds(userIdRef.current, ids),
+        ]);
+        const preview = buildImportPreview({
+          fileName: file.name || 'OmniCal backup',
+          exportedAt: parsed.data.exportedAt,
+          importData: parsed.importData,
+          settings: parsed.importData.themePrefs
+            ? { themePrefs: parsed.importData.themePrefs }
+            : undefined,
+          hasAnySettings: Boolean(parsed.importData.themePrefs),
+          currentItems,
+          cloudDeletedIds,
+        });
+        setImportMode('skip');
+        setImportSettings(preview.hasThemeSettings);
+        setImportPreview(preview);
+      } catch (error) {
+        console.error('[OmniCal import] Preview failed:', error);
+        showExportToast(
+          'error',
+          'Could not prepare the import preview. Try again.'
+        );
+      }
+    },
+    [showExportToast]
+  );
+
+  const handleImportData = useCallback(async () => {
+    if (!importPreview || importInFlightRef.current) return;
+    importInFlightRef.current = true;
+    setIsImportingData(true);
+    setImportError(null);
+
+    try {
+      const currentItems = await loadStoredEventsForBackup();
+      const cloudDeletedIds = await loadCloudDeletedEventIds(
+        userIdRef.current,
+        importPreview.events.map((event) => event.id)
+      );
+      const plan = buildImportPlan({
+        events: importPreview.events,
+        mode: importMode,
+        currentItems,
+        cloudDeletedIds,
+        currentThemePrefs: themePrefs,
+        backupThemePrefs: importPreview.themePrefs,
+        importSettings,
+        invalidCount: importPreview.counts.skippedItems,
+        duplicateCount: importPreview.issues.filter((issue) =>
+          issue.reason.startsWith('Duplicate id')
+        ).length,
+        unknownSettings: importPreview.unknownSettings,
+      });
+
+      const uid = userIdRef.current;
+      const finalEvents = await persistEventsBatchWithHold(
+        uid,
+        plan.writes,
+        {
+          online: isOnlineRef.current,
+          includeCreatedAt: true,
+          creatingIds: plan.creatingIds,
+        }
+      );
+
+      // Ignore a completion that races an account switch.
+      if (userIdRef.current !== uid) return;
+
+      if (finalEvents.length > 0) {
+        setEvents((previous) => mergeImportedEvents(previous, finalEvents));
+        // Re-read the canonical store so a slow initial load can never replace
+        // the imported state with a stale pre-import snapshot.
+        const refreshed = await loadStoredEvents(loadCustomCategories());
+        if (userIdRef.current !== uid) return;
+        setEvents(refreshed);
+      }
+      if (plan.settingsChanged && plan.themePrefs) {
+        setThemePrefs(plan.themePrefs);
+        setSettingsDirtyTick((tick) => tick + 1);
+      }
+
+      setImportPreview(null);
+      showExportToast(
+        'success',
+        formatImportSummary({
+          imported: plan.newCount + plan.replacedCount,
+          skipped: plan.skippedExistingCount + plan.skippedInvalidCount,
+          restored: plan.restoredCount,
+        })
+      );
+    } catch (error) {
+      console.error('[OmniCal import] Failed:', error);
+      setImportError(
+        'Import could not be completed. Your existing data was not deleted. Try again.'
+      );
+    } finally {
+      importInFlightRef.current = false;
+      setIsImportingData(false);
+    }
+  }, [importPreview, importMode, importSettings, themePrefs, showExportToast]);
+
   return (
     <div
       ref={appRootRef}
@@ -1773,6 +1960,8 @@ export const App: React.FC = () => {
           onApplySplitWeekDemo={() => handleApplySplitWeekDemo(currentDate)}
           onDownloadData={handleDownloadData}
           isExportingData={isExportingData}
+          onImportData={handleOpenImport}
+          isImportingData={isImportingData}
         />
 
         <main
@@ -1992,6 +2181,43 @@ export const App: React.FC = () => {
           {exportToast.message}
         </div>
       )}
+
+      <input
+        ref={importFileInputRef}
+        type="file"
+        accept=".json,application/json"
+        className="hidden"
+        tabIndex={-1}
+        aria-hidden="true"
+        onChange={(event) => {
+          const file = event.target.files?.[0];
+          event.target.value = '';
+          if (file) void handleImportFileSelected(file);
+        }}
+      />
+
+      <AnimatePresence>
+        {importPreview && (
+          <ImportDataModal
+            preview={importPreview}
+            mode={importMode}
+            importSettings={importSettings}
+            isImporting={isImportingData}
+            error={importError}
+            onChangeMode={setImportMode}
+            onChangeImportSettings={setImportSettings}
+            onCancel={() => {
+              if (!importInFlightRef.current) setImportPreview(null);
+            }}
+            onImport={() => {
+              void handleImportData();
+            }}
+            onDownloadFirst={() => {
+              void handleDownloadData();
+            }}
+          />
+        )}
+      </AnimatePresence>
 
       {/* Animated In-App 10-Minute Reminder Toast Stack */}
       <ReminderToastStack
